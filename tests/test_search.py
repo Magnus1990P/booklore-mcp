@@ -131,7 +131,7 @@ async def test_bulk_update_reports_partial_success(authed):
     async with Client(mcp) as c:
         result = await c.call_tool(
             "bulk_update_metadata",
-            {"book_ids": [1, 999], "patch": {"tags": {"add": ["t"]}}},
+            {"book_ids": [1, 999], "patch": {"tags": {"add": ["t"]}}, "dry_run": False},
         )
 
     data = result.data
@@ -154,6 +154,61 @@ async def test_ping_reports_authenticated_with_version_and_libraries(authed):
     assert d["book_count"] == 2
     assert d["server_version"] == "1.2.3"
     assert d["library_count"] == 1
+
+
+async def test_healthcheck_returns_user_and_library_overview(authed):
+    authed.get(f"{BASE}/api/v1/healthcheck").mock(
+        return_value=httpx.Response(200, json={"data": {"version": "1.2.3"}})
+    )
+    authed.get(f"{BASE}/api/v1/books").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {"id": 1, "libraryId": 1},
+                {"id": 2, "libraryId": 1},
+                {"id": 3, "libraryId": 2},
+            ],
+        )
+    )
+    authed.get(f"{BASE}/api/v1/libraries").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {"id": 1, "name": "Books"},
+                {"id": 2, "name": "Docs"},
+                {"id": 3, "name": "Empty"},
+            ],
+        )
+    )
+    authed.get(f"{BASE}/api/v1/shelves").mock(return_value=httpx.Response(200, json=[{"id": 7}]))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("healthcheck", {})
+
+    d = result.data
+    assert d["ok"] is True and d["authenticated"] is True
+    assert d["user"] == "tester"  # service account in default mode
+    assert d["identity"] == {"auth_mode": "service", "kind": "service", "user": "tester"}
+    assert d["server_version"] == "1.2.3"
+    assert d["total_books"] == 3
+    assert d["libraries"] == [
+        {"id": 1, "name": "Books", "book_count": 2},
+        {"id": 2, "name": "Docs", "book_count": 1},
+        {"id": 3, "name": "Empty", "book_count": 0},  # empty libraries still listed
+    ]
+    assert d["shelf_count"] == 1
+
+
+async def test_healthcheck_reports_down_server(authed):
+    authed.get(f"{BASE}/api/v1/healthcheck").mock(side_effect=httpx.ConnectError("refused"))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("healthcheck", {})
+
+    d = result.data
+    assert d["ok"] is False and d["authenticated"] is False
+    assert "refused" in d["error"]
+    assert d["user"] == "tester"  # identity is still reported when Grimmory is down
 
 
 async def test_set_field_locks_builds_field_actions(authed):

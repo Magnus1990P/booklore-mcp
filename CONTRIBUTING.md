@@ -31,8 +31,9 @@ uv run pytest               # tests — fully offline, no live BookLore needed
 
 | Path | What's in it |
 |---|---|
-| `src/booklore_mcp/client.py` | The `BookLoreClient` (auth, retry, caching) + `BookLoreError` |
-| `src/booklore_mcp/runtime.py` | The shared, swappable `client` singleton |
+| `src/booklore_mcp/client.py` | The `BookLoreClient` (auth, retry, caching, per-request dispatch) + `BookLoreError` |
+| `src/booklore_mcp/sessions.py` | OIDC mode: per-token `SessionRegistry` (userinfo validation, allowlist, bounded cache) |
+| `src/booklore_mcp/runtime.py` | The shared, swappable `client` singleton (+ `sessions`) |
 | `src/booklore_mcp/config.py` | Env-var configuration + the `ReadStatus` literal |
 | `src/booklore_mcp/log.py` | structlog configuration (`configure_logging`, `get_logger`) |
 | `src/booklore_mcp/models.py` | Pydantic response models (`BookSummary`, `SearchResult`) |
@@ -104,8 +105,13 @@ uv run fastmcp call server.py search_books --input-json '{"filters": {"missing":
 
 ## Pull requests
 
-- Branch off `main`; keep changes focused.
-- Make sure lint, format, mypy, and tests all pass.
+The release flow is: commit to `develop`, tag the release (`vX.Y.Z`, matching the
+`version` in `pyproject.toml`), then open a PR `develop` → `main`. CI validates the
+PR; merging to `main` triggers the release pipeline, which publishes the container
+image. See [CICD.md](CICD.md) for the full flow and pipeline details.
+
+- Branch off `develop`; keep changes focused.
+- Make sure lint, format, mypy, and tests all pass (the commands above).
 - If you add or change behavior, update the README tool table and any relevant env
-  vars, and add tests.
+  vars, and add tests. If you touch `.github/workflows/`, update `CICD.md` too.
 - Don't commit secrets — `.env` is gitignored; pass credentials via the environment.

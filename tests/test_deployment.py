@@ -35,6 +35,7 @@ EXPECTED_TOOLS = {
     "get_reading_stats",
     "get_recommendations",
     "get_shelf_books",
+    "healthcheck",
     "isbn_lookup",
     "list_authors",
     "list_books",

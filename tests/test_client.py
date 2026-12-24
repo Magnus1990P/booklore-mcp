@@ -145,3 +145,58 @@ async def test_fresh_full_book_list_also_serves_light_requests(respx_mock):
     await light_first.get_books()
     await light_first.get_books(with_description=True)  # light can't stand in for full
     assert books.call_count == 3
+
+
+async def test_static_token_is_used_without_login(respx_mock):
+    login = _login_route(respx_mock)
+    books = respx_mock.get(f"{BASE}/api/v1/books").mock(return_value=httpx.Response(200, json=[]))
+
+    client = BookLoreClient(BASE, "alice", None, access_token="oidc-token-123")
+    assert await client.get("/api/v1/books") == []
+
+    assert not login.called  # pre-issued token: no login, no refresh
+    assert books.calls.last.request.headers["Authorization"] == "Bearer oidc-token-123"
+
+
+async def test_static_token_401_is_terminal_not_refreshed(respx_mock):
+    login = _login_route(respx_mock)
+    refresh = respx_mock.post(f"{BASE}/api/v1/auth/refresh").mock(return_value=httpx.Response(401))
+    respx_mock.get(f"{BASE}/api/v1/books").mock(return_value=httpx.Response(401))
+
+    client = BookLoreClient(BASE, "alice", None, access_token="oidc-token-123")
+    with pytest.raises(BookLoreError, match="cannot refresh OIDC tokens"):
+        await client.get("/api/v1/books")
+
+    assert not login.called
+    assert not refresh.called
+
+
+async def test_dispatch_delegates_to_resolved_session_client(respx_mock):
+    login = _login_route(respx_mock, token="svc-acc")
+
+    def _books(request: httpx.Request) -> httpx.Response:
+        if request.headers["Authorization"] == "Bearer oidc-token-123":
+            return httpx.Response(200, json=[{"id": 9}])
+        return httpx.Response(200, json=[])
+
+    books = respx_mock.get(f"{BASE}/api/v1/books").mock(side_effect=_books)
+
+    session_client = BookLoreClient(BASE, "alice", None, access_token="oidc-token-123")
+    client = BookLoreClient(BASE, "tester", "secret")
+    client._resolver = lambda: _return(session_client)
+    assert await client.get("/api/v1/books") == [{"id": 9}]
+    assert not login.called  # session token used, no service login
+
+    # Resolver returning None (no token on the request) falls back to the service client.
+    client._resolver = lambda: _return(None)
+    assert await client.get("/api/v1/books") == []
+    assert login.called
+
+    assert [c.request.headers["Authorization"] for c in books.calls] == [
+        "Bearer oidc-token-123",
+        "Bearer svc-acc",
+    ]
+
+
+async def _return(value):
+    return value

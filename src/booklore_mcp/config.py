@@ -10,11 +10,50 @@ from __future__ import annotations
 import os
 from typing import Literal
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 # --- Configuration (from environment) --------------------------------------
 
 BASE_URL = os.environ.get("BOOKLORE_URL", "http://localhost:6060").rstrip("/")
 USERNAME = os.environ.get("BOOKLORE_USERNAME")
 PASSWORD = os.environ.get("BOOKLORE_PASSWORD")
+# Who the MCP server acts as. "service" (default): the single BOOKLORE_USERNAME
+# account for every request — the original behavior. "oidc": each MCP HTTP
+# request may carry the caller's OIDC access token (Authorization: Bearer, or
+# X-Forwarded-Access-Token when TRUST_PROXY_HEADERS is on) and is then executed
+# against BookLore as that user; requests without a token fall back to the
+# service account when ALLOW_SERVICE_FALLBACK is on.
+AUTH_MODE = os.environ.get("BOOKLORE_AUTH_MODE", "service").strip().lower()
+# Trust X-Forwarded-Access-Token from a reverse proxy (oauth2-proxy with
+# --pass-access-token). Only enable when the server is reachable ONLY through
+# that proxy — the header is client-spoofable otherwise.
+TRUST_PROXY_HEADERS = _env_bool("BOOKLORE_TRUST_PROXY_HEADERS", False)
+# OIDC userinfo endpoint used to validate forwarded tokens and resolve the
+# username (required when AUTH_MODE=oidc). E.g. Kanidm:
+# https://kanidm.example.com/oauth2/openid/<client>/userinfo
+OIDC_USERINFO_URL = os.environ.get("BOOKLORE_OIDC_USERINFO_URL")
+# Claim in the userinfo response that names the user.
+OIDC_USERNAME_CLAIM = os.environ.get("BOOKLORE_OIDC_USERNAME_CLAIM", "preferred_username")
+# Seconds to call the userinfo endpoint (kept short and separate from TIMEOUT).
+OIDC_USERINFO_TIMEOUT = float(os.environ.get("BOOKLORE_OIDC_USERINFO_TIMEOUT", "10"))
+# Optional comma-separated allowlist of usernames (lowercased) that may use this
+# server in oidc mode. Empty = any valid IdP token is accepted.
+ALLOWED_USERS = frozenset(
+    u.strip().lower() for u in os.environ.get("BOOKLORE_ALLOWED_USERS", "").split(",") if u.strip()
+)
+# In oidc mode, allow requests without a token to run as the service account.
+ALLOW_SERVICE_FALLBACK = _env_bool("BOOKLORE_ALLOW_SERVICE_FALLBACK", True)
+# Per-token session cache bounds (oidc mode): idle TTL in seconds and max
+# concurrent sessions (LRU eviction) — keeps memory bounded and limits how many
+# distinct tokens can be probed.
+SESSION_TTL = float(os.environ.get("BOOKLORE_SESSION_TTL", "3600"))
+MAX_SESSIONS = int(os.environ.get("BOOKLORE_MAX_SESSIONS", "64"))
 # Per-request timeout (seconds). Metadata writes regenerate covers server-side and
 # can be slow, so default generously; override with BOOKLORE_TIMEOUT.
 TIMEOUT = float(os.environ.get("BOOKLORE_TIMEOUT", "120"))

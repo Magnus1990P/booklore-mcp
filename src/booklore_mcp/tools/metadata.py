@@ -23,6 +23,7 @@ from ..helpers import (
     _meta,
     _normalize_goodreads_id,
     _normalize_metadata,
+    _plan_patch,
     _put_metadata,
     _validate_clear_fields,
 )
@@ -178,6 +179,7 @@ async def bulk_update_metadata(
     book_ids: list[int] | None = None,
     patch: dict | None = None,
     items: list[dict] | None = None,
+    dry_run: bool = True,
     ctx: Context | None = None,
 ) -> dict:
     """Apply per-book metadata patches to many books in one call.
@@ -189,9 +191,15 @@ async def bulk_update_metadata(
       - "metadata": {field: value, ...} — arbitrary BookMetadata fields (isbn13,
         language, publisher, seriesName, …) written with REPLACE_WHEN_PROVIDED.
       - "clear_fields": [field, ...] — fields to null out.
-    This covers bulk fills beyond tags/categories (e.g. ISBNs). For read status use
-    bulk_set_read_status. Partial success is reported per book; one bad id never
-    fails the batch. Returns {updated:[ids], failed:[{book_id,error}], books:[records]}.
+    This covers bulk fills beyond tags/categories (e.g. ISBNs, reclassifying
+    mis-indexed documents). For read status use bulk_set_read_status.
+
+    `dry_run=True` (the default) writes NOTHING: it computes the exact patch each
+    book would receive and returns {dry_run, planned:[{book_id, would_change,
+    metadata, clear_fields}], failed}. Show the user the preview and only call
+    again with dry_run=False after they approve. Partial success is reported per
+    book; one bad id never fails the batch. Applied mode returns {dry_run:false,
+    updated:[ids], failed:[{book_id,error}], books:[records]}.
     """
     if items and (book_ids or patch):
         raise BookLoreError("Pass either book_ids+patch OR items, not both.")
@@ -210,6 +218,17 @@ async def bulk_update_metadata(
             try:
                 if not isinstance(bid, int):
                     raise BookLoreError("each item needs an integer 'book_id'")
+                if dry_run:
+                    book = await runtime.client.get(
+                        f"/api/v1/books/{bid}", params={"withDescription": "false"}
+                    )
+                    meta_patch, clear_fields = _plan_patch(book, entry.get("patch") or {})
+                    planned = {
+                        "would_change": bool(meta_patch or clear_fields),
+                        "metadata": meta_patch,
+                        "clear_fields": clear_fields,
+                    }
+                    return bid, planned, None
                 return bid, await _apply_patch(bid, entry.get("patch") or {}), None
             except Exception as exc:
                 return bid, None, {"book_id": bid, "error": str(exc)}
@@ -220,17 +239,22 @@ async def bulk_update_metadata(
                 if ctx is not None:
                     await ctx.report_progress(progress=done, total=total)
 
+    planned: list[dict] = []
     updated: list[int] = []
     failed: list[dict] = []
     books: list[dict] = []
     # gather preserves input order, so results stay aligned with `work`.
-    for bid, book, error in await asyncio.gather(*(_one(e) for e in work)):
+    for bid, payload, error in await asyncio.gather(*(_one(e) for e in work)):
         if error is not None:
             failed.append(error)
+        elif dry_run:
+            planned.append({"book_id": bid, **payload})
         else:
             updated.append(bid)
-            books.append(book)
-    return {"updated": updated, "failed": failed, "books": books}
+            books.append(payload)
+    if dry_run:
+        return {"dry_run": True, "planned": planned, "failed": failed}
+    return {"dry_run": False, "updated": updated, "failed": failed, "books": books}
 
 
 @mcp.tool(annotations={"idempotentHint": True, "title": "Add tags"})
@@ -335,16 +359,13 @@ async def fetch_metadata_candidates(
                 "author": names[0] if names else None,
             }
 
-    token = await runtime.client._ensure_token()
     body = {"bookId": book_id, "providers": provs, **query}
 
     candidates: list[dict] = []
     try:
-        async with runtime.client._http.stream(
-            "POST",
+        async with runtime.client.stream_post(
             f"/api/v1/books/{book_id}/metadata/prospective",
             json=body,
-            headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
             timeout=180.0,
         ) as resp:
             if resp.status_code >= 400:

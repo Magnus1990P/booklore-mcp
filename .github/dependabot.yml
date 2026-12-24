@@ -5,8 +5,11 @@ version: 2
 
 updates:
   # Python dependencies: pyproject.toml (ranges) and uv.lock (pinned versions).
+  # Dependabot PRs target develop (the integration branch); they are merged to
+  # main via the release flow described in CICD.md.
   - package-ecosystem: "uv"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -28,6 +31,7 @@ updates:
   # digest together.
   - package-ecosystem: "docker"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "weekly"
       day: "monday"

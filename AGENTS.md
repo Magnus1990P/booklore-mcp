@@ -9,8 +9,10 @@ repository. Human contributors: see [README.md](README.md) and
 A local [MCP](https://modelcontextprotocol.io) server that wraps a self-hosted
 **BookLore** instance's REST API (`/api/v1/...`) so an MCP host (Claude Desktop/Code)
 can search a library, read and edit metadata, manage shelves, and track reading
-progress. It is **single-user**: it logs in with the owner's BookLore credentials
-(JWT access + refresh, refreshed automatically on a 401). It runs as a long-lived
+progress. It is **single-user by default**: it logs in with the owner's BookLore
+credentials (JWT access + refresh, refreshed automatically on a 401); in
+`BOOKLORE_AUTH_MODE=oidc` each request instead runs as the user whose forwarded
+OIDC token it validates (see `sessions.py`). It runs as a long-lived
 **HTTP** server by default, or over **stdio** (`MCP_TRANSPORT=stdio`) for local hosts
 that launch it directly.
 
@@ -20,8 +22,9 @@ that launch it directly.
 src/booklore_mcp/        # all application code (src layout)
   config.py              # env-var configuration + ReadStatus literal
   log.py                 # structlog setup (configure_logging / get_logger)
-  client.py              # BookLoreClient (auth, retry, cache) + BookLoreError
-  runtime.py             # the shared, swappable `client` singleton
+  client.py              # BookLoreClient (auth, retry, cache, static-token + dispatch) + BookLoreError
+  sessions.py            # oidc mode: per-token SessionRegistry (userinfo validation, allowlist, bounded cache)
+  runtime.py             # the shared, swappable `client` singleton (+ `sessions`, `close()`, `current_identity()`)
   models.py              # Pydantic response models (BookSummary, SearchResult)
   helpers.py             # shared helpers (filtering, metadata patch, summaries)
   app.py                 # the FastMCP instance `mcp`, lifespan, main()
@@ -41,16 +44,26 @@ Key internals to know before editing:
   `from .. import runtime`), **never** `from .runtime import client`. The test suite
   swaps `runtime.client` wholesale to reset auth/cache state between tests, and a
   direct name-import would not see the swap.
+- **Auth modes.** `BOOKLORE_AUTH_MODE=service` (default) logs in once with
+  `BOOKLORE_USERNAME`/`BOOKLORE_PASSWORD`. `BOOKLORE_AUTH_MODE=oidc` wires a
+  `SessionRegistry` into `client._resolver`: each HTTP request's forwarded OIDC token
+  (Authorization header, or `X-Forwarded-Access-Token` when proxy headers are trusted)
+  is validated against `BOOKLORE_OIDC_USERINFO_URL` and the call dispatches to a
+  per-token session client inside `BookLoreClient._active()` — so tool code keeps
+  calling `runtime.client.*` unchanged. Never log tokens (sessions are keyed by
+  SHA-256); never read `client._http`/`client._ensure_token` from tools — use the
+  public `healthcheck()` / `stream_post()` / `get_*` methods so dispatch applies.
 - **Tools and prompts register by import side-effect.** `tools/__init__.py` imports every
   tool module (each decorates functions with `@mcp.tool`), and the package `__init__.py`
   imports `prompts`. A new tool module must be added to `tools/__init__.py`, and new
   tools to `EXPECTED_TOOLS` in `tests/test_deployment.py`.
 - **Writes that an LLM plans go through a preview.** Follow the `dry_run=True` default
-  pattern (`normalize_goodreads_ids`, `organize_shelves`): preview, let the user approve,
-  then apply. Keep such writes additive. `app.py` must not import `tools`
-  (that would create a cycle) — the package `__init__.py` / `__main__.py` pulls them in.
+  pattern (`normalize_goodreads_ids`, `organize_shelves`, `bulk_update_metadata`):
+  preview, let the user approve, then apply. Keep such writes additive. `app.py` must
+  not import `tools` (that would create a cycle) — the package `__init__.py` /
+  `__main__.py` pulls them in.
 - Module layering is one-directional:
-  `config,log,models → client → runtime → helpers → app → tools/*`.
+  `config,log,models → client → sessions → runtime → helpers → app → tools/*`.
 
 ## Running checks
 
@@ -84,7 +97,14 @@ python -m booklore_mcp              # equivalent module entrypoint
   prefer additive operations (e.g. `add_to_shelves`) over wholesale replacement.
 - **Don't leak auth in logs.** Keep timeouts and retries bounded (`BOOKLORE_TIMEOUT`,
   `BOOKLORE_RETRIES`, `BOOKLORE_BACKOFF`); never log bearer tokens or request bodies
-  that carry them.
+  that carry them. In oidc mode this includes forwarded OIDC tokens: log the resolved
+  username and the session key prefix only.
+- **oidc mode exposure.** The forwarded token is the credential — keep the HTTP
+  transport on loopback or behind the authenticating proxy. `BOOKLORE_TRUST_PROXY_HEADERS`
+  must only be enabled when the port is reachable *only* through the proxy that sets
+  `X-Forwarded-Access-Token` (the header is client-spoofable otherwise); `app.main()`
+  warns when it's combined with a non-loopback bind. Use `BOOKLORE_ALLOWED_USERS` +
+  `BOOKLORE_ALLOW_SERVICE_FALLBACK=false` to restrict who can use the server at all.
 - **Supply chain & runtime.** Keep `uv.lock` pinned; the CI `pip-audit` job scans
   dependencies. The container runs as the non-root `app` user — keep it that way.
 - **Security audits.** `.claude/agents/security-auditor.md` is a read-only Claude Code
@@ -98,7 +118,10 @@ python -m booklore_mcp              # equivalent module entrypoint
   to call it — keep them accurate, specific, and unambiguous, and update them in the
   same change that alters behavior.
 - **Keep docs in sync with code.** When you add/rename/remove a tool or env var, update
-  the README tool table, this file, and `CONTRIBUTING.md` together.
+  the README tool table, this file, and `CONTRIBUTING.md` together. When you change
+  `.github/workflows/` or the release flow, update `CICD.md` (CI validates on
+  develop/main/PRs/tags and never publishes; `release.yml` publishes the GHCR image
+  on merge to `main`).
 - **Document configuration.** Every env var should have a documented purpose and default
   (see `config.py` and the README environment table).
 - **Logging over prints.** Use the structured logger from `log.py`; everything goes to

@@ -1,0 +1,92 @@
+name: Release
+
+# Release pipeline: runs when a PR is merged into main (push to main) and
+# publishes the container image to GitHub Container Registry. Day-to-day
+# validation lives in ci.yml — see CICD.md for the full flow
+# (commit to develop -> tag vX.Y.Z -> PR to main -> merge -> this pipeline).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a main run mid-push — an interrupted image push leaves a
+  # half-written manifest.
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish container image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write  # GHCR publish only; every other pipeline stays read-only
+    steps:
+      - name: Checkout code (full history, with tags)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Image name and version from pyproject.toml
+        id: version
+        run: |
+          version="$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          # Basic semver sanity check.
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::pyproject.toml version '$version' is not semver"
+            exit 1
+          fi
+
+      - name: Verify the release tag exists and matches the version
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          if ! git tag --list "v$version" | grep -q .; then
+            echo "::error::No tag v$version in the repo. Tag the release commit on develop"
+            echo "         (git tag v$version && git push origin v$version) before merging to main."
+            exit 1
+          fi
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          img="${{ env.IMAGE }}"
+          IFS='.' read -r major minor _ <<< "$v"
+          tags="$img:$v,$img:$major.$minor,$img:sha-${GITHUB_SHA::7}"
+          # `latest` only for stable releases — a pre-release (v1.3.0-rc1) never moves it.
+          case "$v" in *-*) ;; *) tags="$tags,$img:latest" ;; esac
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "image tags: $tags"
+
+      - name: Set up QEMU (arm64 builds)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

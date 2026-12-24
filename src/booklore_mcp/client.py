@@ -3,12 +3,19 @@
 Logs in with BOOKLORE_USERNAME / BOOKLORE_PASSWORD to obtain a JWT access + refresh
 token pair, attaches `Authorization: Bearer`, refreshes on a 401, retries transient
 transport/5xx failures with backoff, and serves a short-TTL cache of the full book list.
+
+It can also wrap a pre-issued token (`access_token=`, used for per-user OIDC sessions:
+no login, no refresh — a 401 is terminal), and dispatch each call to a per-request
+session client via the `_resolver` hook (wired by `runtime` in oidc auth mode), so
+tool code keeps calling this one object while each MCP request runs as its own user.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -45,6 +52,7 @@ class BookLoreClient:
         retries: int = 0,
         backoff: float = 0.5,
         cache_ttl: float = 0.0,
+        access_token: str | None = None,
     ):
         self._base_url = base_url
         self._username = username
@@ -53,7 +61,10 @@ class BookLoreClient:
         self._retries = max(0, retries)
         self._backoff = backoff
         self._cache_ttl = cache_ttl
-        self._access_token: str | None = None
+        # A pre-issued token (oidc mode): used as-is, never logged in, and —
+        # since the server can't refresh an IdP token — a 401 is terminal.
+        self._static_token = access_token is not None
+        self._access_token: str | None = access_token
         self._refresh_token: str | None = None
         self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout)
         # Serializes login/refresh so concurrent tool calls can't race on the
@@ -61,6 +72,19 @@ class BookLoreClient:
         self._auth_lock = asyncio.Lock()
         # Short-TTL cache of the full book list, keyed by with_description.
         self._books_cache: dict[bool, tuple[float, list[dict]]] = {}
+        # Per-request dispatch hook (set by runtime in oidc mode): returns the
+        # session client for the current HTTP request, or None to use `self`.
+        # Session clients themselves leave this None, so dispatch never recurses.
+        self._resolver: Callable[[], Awaitable[BookLoreClient | None]] | None = None
+
+    async def _active(self) -> BookLoreClient:
+        """The client this call should run on: the per-request session client
+        when a resolver is wired and resolves one, else this client."""
+        if self._resolver is not None:
+            resolved = await self._resolver()
+            if resolved is not None:
+                return resolved
+        return self
 
     # -- transport (retry + wrap httpx errors as BookLoreError) --------------
 
@@ -161,12 +185,23 @@ class BookLoreClient:
         async with self._auth_lock:
             if self._access_token != stale_token:
                 return
+            if self._static_token:
+                # An IdP-issued token can't be refreshed here — the caller has
+                # to re-authenticate upstream and send a fresh token.
+                raise BookLoreError(
+                    "BookLore rejected the forwarded session token (401). "
+                    "Re-authenticate in the MCP client (OpenClaw) to obtain a "
+                    "fresh token; this server cannot refresh OIDC tokens."
+                )
             if not await self._refresh():
                 await self._login()
 
     # -- request with one auth retry ----------------------------------------
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        active = await self._active()
+        if active is not self:
+            return await active.request(method, path, **kwargs)
         caller_headers = kwargs.pop("headers", {})
         token = await self._ensure_token()
         headers = {**caller_headers, "Authorization": f"Bearer {token}"}
@@ -211,6 +246,9 @@ class BookLoreClient:
 
         The full (withDescription) list is a superset of the light one, so a fresh full
         list also answers a light request instead of triggering a second download."""
+        active = await self._active()
+        if active is not self:
+            return await active.get_books(with_description)
         if self._cache_ttl > 0:
             for key in (with_description, True):
                 hit = self._books_cache.get(key)
@@ -225,6 +263,49 @@ class BookLoreClient:
         if self._cache_ttl > 0:
             self._books_cache[with_description] = (time.monotonic(), books)
         return books
+
+    async def healthcheck(self) -> Any:
+        """Unauthenticated liveness probe (GET /api/v1/healthcheck), dispatched
+        to the per-request session client when one is resolved."""
+        active = await self._active()
+        if active is not self:
+            return await active.healthcheck()
+        resp = await self._http.get("/api/v1/healthcheck")
+        return resp.json()
+
+    @asynccontextmanager
+    async def stream_post(self, path: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+        """POST with the auth header and one 401-retry, yielding the streaming
+        response (used for the SSE prospective-metadata endpoint). Dispatched to
+        the per-request session client when one is resolved."""
+        active = await self._active()
+        if active is not self:
+            async with active.stream_post(path, **kwargs) as resp:
+                yield resp
+            return
+        caller_headers = kwargs.pop("headers", {})
+        token = await self._ensure_token()
+        headers = {
+            **caller_headers,
+            "Authorization": f"Bearer {token}",
+            "Accept": "text/event-stream",
+        }
+        resp = await self._send_stream("POST", path, headers=headers, **kwargs)
+        if resp.status_code == 401:
+            await resp.aread()
+            await resp.aclose()
+            await self._reauthenticate(token)
+            headers["Authorization"] = f"Bearer {self._access_token}"
+            resp = await self._send_stream("POST", path, headers=headers, **kwargs)
+        try:
+            yield resp
+        finally:
+            await resp.aclose()
+
+    async def _send_stream(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Send a request without reading the body (streaming response)."""
+        request = self._http.build_request(method, path, **kwargs)
+        return await self._http.send(request, stream=True)
 
     async def close(self) -> None:
         """Close the underlying HTTP connection pool."""

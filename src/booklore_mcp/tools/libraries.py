@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import suppress
 from typing import Any
 
 from .. import runtime
 from ..app import mcp
 from ..client import BookLoreError
-from ..config import USERNAME
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "title": "List libraries"})
@@ -70,18 +70,21 @@ async def bookdrop_rescan() -> dict:
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True, "title": "Ping / whoami"})
 async def ping() -> dict:
-    """Liveness + auth probe. `ok` false means the server is unreachable; ok=true with
-    authenticated=false means reachable but the login was rejected or credentials are
-    unset — so the client can tell "down" from "logged out" before a long batch.
+    """Liveness + auth probe + acting identity. `ok` false means the server is
+    unreachable; ok=true with authenticated=false means reachable but the login was
+    rejected or credentials are unset — so the client can tell "down" from "logged
+    out" before a long batch.
 
-    Reachability + version come from the unauthenticated /healthcheck; user,
-    book_count and library_count are added once authenticated.
+    Reachability + version come from the unauthenticated /healthcheck; identity,
+    user, book_count and library_count are added once authenticated. In oidc auth mode
+    `identity` shows which Grimmory user this call runs as (the OIDC token's user, or
+    the service-account fallback) — use it to confirm whose session a write lands in.
     """
     result: dict[str, Any] = {"ok": False, "authenticated": False}
 
     # Unauthenticated liveness probe — distinguishes "down" from "logged out".
     try:
-        health = (await runtime.client._http.get("/api/v1/healthcheck")).json()
+        health = await runtime.client.healthcheck()
     except Exception as exc:  # transport-level failure
         result["error"] = str(exc)
         return result
@@ -97,7 +100,81 @@ async def ping() -> dict:
     except BookLoreError as exc:
         result["error"] = str(exc)
         return result
-    result.update(authenticated=True, user=USERNAME, book_count=len(books or []))
+    identity = await runtime.current_identity()
+    result.update(
+        authenticated=True,
+        user=identity.get("user"),
+        identity=identity,
+        book_count=len(books or []),
+    )
     with suppress(BookLoreError):
         result["library_count"] = len(await runtime.client.get("/api/v1/libraries") or [])
+    return result
+
+
+@mcp.tool(
+    annotations={
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "title": "Whoami / healthcheck + library overview",
+    }
+)
+async def healthcheck() -> dict:
+    """Whoami + healthcheck: who this call runs as, plus a basic library overview.
+
+    Returns {ok, user, identity, server_version, authenticated, total_books,
+    libraries:[{id, name, book_count}], shelf_count}. `user`/`identity` are the
+    headline: in oidc auth mode the OIDC token's user (kind "oidc"), otherwise the
+    service account (kind "service" / "service-fallback") — so you can confirm whose
+    Grimmory session a subsequent write lands in. `ok` false means Grimmory is
+    unreachable; `authenticated` false means reachable but the session was rejected.
+    `libraries` lists every library (even empty ones) with its book count.
+    """
+    result: dict[str, Any] = {"ok": False, "authenticated": False}
+
+    # Unauthenticated liveness probe — distinguishes "down" from "logged out". The
+    # dispatch through the session resolver also establishes the per-user session,
+    # so the identity read right after reflects the request's OIDC token.
+    try:
+        health = await runtime.client.healthcheck()
+    except Exception as exc:  # transport-level failure
+        result["error"] = str(exc)
+        identity = await runtime.current_identity()
+        result["user"] = identity.get("user")
+        result["identity"] = identity
+        return result
+    result["ok"] = True
+    identity = await runtime.current_identity()
+    result["user"] = identity.get("user")
+    result["identity"] = identity
+    payload = health.get("data") if isinstance(health, dict) else None
+    version = (payload or health or {}).get("version")
+    if version:
+        result["server_version"] = version
+
+    # Auth probe + overview.
+    try:
+        books = await runtime.client.get("/api/v1/books", params={"withDescription": "false"}) or []
+    except BookLoreError as exc:
+        result["error"] = str(exc)
+        return result
+    result["authenticated"] = True
+    result["total_books"] = len(books)
+    per_library = Counter(
+        b.get("libraryId") for b in books if isinstance(b, dict) and b.get("libraryId") is not None
+    )
+    libraries: list[dict] = []
+    with suppress(BookLoreError):
+        for lib in await runtime.client.get("/api/v1/libraries") or []:
+            if isinstance(lib, dict):
+                libraries.append(
+                    {
+                        "id": lib.get("id"),
+                        "name": lib.get("name"),
+                        "book_count": per_library.get(lib.get("id"), 0),
+                    }
+                )
+    result["libraries"] = libraries
+    with suppress(BookLoreError):
+        result["shelf_count"] = len(await runtime.client.get("/api/v1/shelves") or [])
     return result

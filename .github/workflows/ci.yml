@@ -1,20 +1,25 @@
 name: CI
 
+# Validation pipeline. Runs on develop/main pushes, pull requests to main, and
+# v* tags — it lints, type-checks, tests, audits dependencies, and builds +
+# smoke-tests the Docker image, but NEVER publishes. Publishing is the release
+# pipeline's job (release.yml), which runs when a PR is merged into main.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
     tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege by default; the docker job alone gets packages: write to publish.
+# Least privilege: this pipeline only reads the repo. The release pipeline
+# (release.yml) is the one that gets packages: write.
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR runs are cancelled; main/tag runs finish so an image push isn't cut off.
+  # Superseded PR runs are cancelled; main/develop/tag runs finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -105,14 +110,11 @@ jobs:
           uvx pip-audit -r requirements.txt
 
   docker:
-    # Builds the image on every run and smoke-tests it. Only a pushed v* release tag
-    # publishes: main pushes and PRs build and test but never push an image.
-    name: Docker Image (build, smoke test, publish on release tag)
+    # Builds the image on every run and smoke-tests it, but never pushes —
+    # publishing happens in release.yml when a PR merges into main.
+    name: Docker Image (build + smoke test)
     runs-on: ubuntu-latest
     needs: [lint, typecheck, test, audit]
-    permissions:
-      contents: read
-      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -126,28 +128,11 @@ jobs:
             exit 1
           fi
 
-      - name: Image name (GHCR requires lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-
       - name: Set up QEMU (arm64 builds)
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-
-      - name: Image tags and labels
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE }}
-          # Tag v1.2.3 -> 1.2.3, 1.2, latest and sha-<short>. A pre-release (v1.3.0-rc1) gets
-          # only 1.3.0-rc1 and sha-<short>, so `latest` always means the newest stable release.
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            type=sha
 
       - name: Build image for smoke test (amd64, loaded locally)
         uses: docker/build-push-action@v7
@@ -197,26 +182,6 @@ jobs:
           done
           echo "MCP server did not answer initialize within 30s"
           exit 1
-
-      - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push (amd64 + arm64)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   all-checks:
     name: All Checks Passed

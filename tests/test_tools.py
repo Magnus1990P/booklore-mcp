@@ -100,6 +100,28 @@ async def test_update_metadata_rejects_unknown_clear_field(authed):
             )
 
 
+async def test_bulk_update_metadata_dry_run_writes_nothing_by_default(authed):
+    authed.get(f"{BASE}/api/v1/books/3").mock(
+        return_value=httpx.Response(200, json={"id": 3, "metadata": {"tags": ["old"]}})
+    )
+    put = authed.put(f"{BASE}/api/v1/books/3/metadata").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    async with Client(mcp) as mcp_client:
+        result = await mcp_client.call_tool(
+            "bulk_update_metadata",
+            {"book_ids": [3], "patch": {"tags": {"add": ["new"]}, "metadata": {"language": "en"}}},
+        )
+
+    assert not put.called  # dry_run=True (default): preview only, no write
+    assert result.data["dry_run"] is True
+    (planned,) = result.data["planned"]
+    assert planned["book_id"] == 3
+    assert planned["would_change"] is True
+    assert planned["metadata"]["tags"] == ["old", "new"]  # merged with existing
+    assert planned["metadata"]["language"] == "en"
+
+
 async def test_bulk_update_metadata_writes_arbitrary_fields(authed):
     authed.get(f"{BASE}/api/v1/books/3").mock(
         return_value=httpx.Response(200, json={"id": 3, "metadata": {}})
@@ -108,13 +130,19 @@ async def test_bulk_update_metadata_writes_arbitrary_fields(authed):
         return_value=httpx.Response(200, json={})
     )
     async with Client(mcp) as mcp_client:
-        await mcp_client.call_tool(
+        result = await mcp_client.call_tool(
             "bulk_update_metadata",
-            {"book_ids": [3], "patch": {"metadata": {"isbn13": "999", "language": "en"}}},
+            {
+                "book_ids": [3],
+                "patch": {"metadata": {"isbn13": "999", "language": "en"}},
+                "dry_run": False,
+            },
         )
 
     body = json.loads(put.calls.last.request.content)
     assert body["metadata"] == {"isbn13": "999", "language": "en"}
+    assert result.data["dry_run"] is False
+    assert result.data["updated"] == [3]
 
 
 async def test_delete_shelf_returns_confirmation(authed):

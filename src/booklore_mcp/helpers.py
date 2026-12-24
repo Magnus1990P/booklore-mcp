@@ -418,8 +418,11 @@ def _validate_clear_fields(clear_fields: list[str] | None) -> None:
         )
 
 
-async def _apply_patch(book_id: int, patch: dict) -> dict:
-    """Apply a per-book patch to one book; return its fresh record.
+def _plan_patch(book: dict, patch: dict) -> tuple[dict, list[str]]:
+    """Compute the exact metadata patch `patch` would write on `book`.
+
+    Returns (meta_patch, clear_fields). Pure: performs no I/O, so bulk dry-runs
+    can show precisely what would change per book.
 
     `patch` keys:
       - tags / categories: {"add": [...], "remove": [...]} — additive merges.
@@ -429,7 +432,6 @@ async def _apply_patch(book_id: int, patch: dict) -> dict:
     """
     clear_fields = patch.get("clear_fields") or []
     _validate_clear_fields(clear_fields)
-    book = await runtime.client.get(f"/api/v1/books/{book_id}", params={"withDescription": "false"})
     meta = book.get("metadata") or {}
     meta_patch: dict[str, Any] = {}
     for field in ("tags", "categories"):
@@ -438,6 +440,13 @@ async def _apply_patch(book_id: int, patch: dict) -> dict:
             meta_patch[field] = _merge_list(meta.get(field), ops.get("add"), ops.get("remove"))
     if extra := patch.get("metadata"):
         meta_patch.update(_normalize_metadata(extra))
+    return meta_patch, clear_fields
+
+
+async def _apply_patch(book_id: int, patch: dict) -> dict:
+    """Apply a per-book patch to one book; return its fresh record. See _plan_patch."""
+    book = await runtime.client.get(f"/api/v1/books/{book_id}", params={"withDescription": "false"})
+    meta_patch, clear_fields = _plan_patch(book, patch)
     if not meta_patch and not clear_fields:
         return book
     await _put_metadata(book_id, meta_patch, clear_fields)
