@@ -52,7 +52,9 @@ async def assign_shelves(
 
 @mcp.tool(annotations={"title": "Create shelf"})
 async def create_shelf(name: str, icon: str | None = None, public_shelf: bool = False) -> dict:
-    """Create a new shelf. Returns the created shelf including its new ID."""
+    """Create a new shelf — pass `public_shelf=True` to create a PUBLIC shelf (visible
+    to other users), or leave it False for a private one. Returns the created shelf
+    including its new ID."""
     body: dict[str, Any] = {"name": name, "publicShelf": public_shelf}
     if icon:
         body["icon"] = icon

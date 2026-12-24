@@ -27,6 +27,7 @@ EXPECTED_TOOLS = {
     "bulk_update_metadata",
     "create_shelf",
     "delete_shelf",
+    "edit_basic_metadata",
     "export_library",
     "fetch_metadata_candidates",
     "find_duplicates",

@@ -174,6 +174,109 @@ async def update_book_metadata(
     )
 
 
+# Display label -> API enum name for the rating fields. Accepts the display label
+# ("Mature") or the enum name ("MATURE"), case-insensitively.
+_CONTENT_RATINGS = {
+    "Everyone": "EVERYONE",
+    "Teen": "TEEN",
+    "Mature": "MATURE",
+    "Adult": "ADULT",
+    "Explicit": "EXPLICIT",
+}
+_AGE_RATINGS = {
+    "All ages": "ALL_AGES",
+    "6+": "SIX_PLUS",
+    "10+": "TEN_PLUS",
+    "13+": "THIRTEEN_PLUS",
+    "16+": "SIXTEEN_PLUS",
+    "18+": "EIGHTEEN_PLUS",
+    "21+": "TWENTY_ONE_PLUS",
+}
+
+
+def _rating_value(display_to_enum: dict[str, str], value: str, field: str) -> str:
+    """Map a user-given rating label to its API enum name, or raise with the valid list."""
+    norm = value.strip().lower().replace("_", " ")
+    for display, enum in display_to_enum.items():
+        if display.lower() == norm:
+            return enum
+    raise BookLoreError(f"Invalid {field} {value!r}. Valid values: {', '.join(display_to_enum)}.")
+
+
+@mcp.tool(annotations={"title": "Edit basic book metadata"})
+async def edit_basic_metadata(
+    book_id: int,
+    authors: list[str] | None = None,
+    title: str | None = None,
+    subtitle: str | None = None,
+    series_name: str | None = None,
+    series_index: float | None = None,
+    series_total: int | None = None,
+    language: str | None = None,
+    genres: list[str] | None = None,
+    open_library_id: str | None = None,
+    asin: str | None = None,
+    goodreads_id: str | None = None,
+    page_count: int | None = None,
+    publisher: str | None = None,
+    published_date: str | None = None,
+    content_rating: str | None = None,
+    age_rating: str | None = None,
+) -> dict:
+    """Set the common metadata fields of one book in a single call — only the fields
+    you pass are written (REPLACE_WHEN_PROVIDED; everything else is left untouched).
+
+    Fields: `authors` (list of name strings), `title`, `subtitle`, `series_name`,
+    `series_index` (position in the series, e.g. 2 or 1.5), `series_total`,
+    `language` (full name with capitalization, e.g. "English", "Norsk", "Svensk" —
+    stored verbatim), `genres` (list; replaces the book's categories/genre list),
+    `open_library_id`, `asin` (Amazon), `goodreads_id` (normalized to its bare numeric
+    id), `page_count`, `publisher`, `published_date` (e.g. "2024-05-01"),
+    `content_rating` (one of Everyone, Teen, Mature, Adult, Explicit) and
+    `age_rating` (one of All ages, 6+, 10+, 13+, 16+, 18+, 21+) — the ratings accept
+    the label or the enum name, case-insensitively.
+
+    Use list_books/get_book to find the book id. To CLEAR a field or edit fields
+    outside this set, use update_book_metadata. Returns the updated record.
+    """
+    patch: dict[str, Any] = {}
+    if authors is not None:
+        patch["authors"] = authors
+    if title is not None:
+        patch["title"] = title
+    if subtitle is not None:
+        patch["subtitle"] = subtitle
+    if series_name is not None:
+        patch["seriesName"] = series_name
+    if series_index is not None:
+        patch["seriesNumber"] = series_index
+    if series_total is not None:
+        patch["seriesTotal"] = series_total
+    if language is not None:
+        patch["language"] = language
+    if genres is not None:
+        patch["categories"] = genres
+    if open_library_id is not None:
+        patch["openLibraryId"] = open_library_id
+    if asin is not None:
+        patch["asin"] = asin
+    if goodreads_id is not None:
+        patch["goodreadsId"] = goodreads_id
+    if page_count is not None:
+        patch["pageCount"] = page_count
+    if publisher is not None:
+        patch["publisher"] = publisher
+    if published_date is not None:
+        patch["publishedDate"] = published_date
+    if content_rating is not None:
+        patch["contentRating"] = _rating_value(_CONTENT_RATINGS, content_rating, "content_rating")
+    if age_rating is not None:
+        patch["ageRating"] = _rating_value(_AGE_RATINGS, age_rating, "age_rating")
+    if not patch:
+        raise BookLoreError("No fields provided — pass at least one field to edit.")
+    return await _put_metadata(book_id, _normalize_metadata(patch))
+
+
 @mcp.tool(annotations={"title": "Bulk update metadata"})
 async def bulk_update_metadata(
     book_ids: list[int] | None = None,

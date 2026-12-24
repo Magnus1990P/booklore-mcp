@@ -92,7 +92,8 @@ acting identity (`user` / `identity.kind: oidc | service-fallback`).
 | `list_libraries` / `refresh_library` / `bookdrop_rescan` | read / write / write | Libraries + paths / rescan a library / rescan bookdrop |
 | `ping` / `healthcheck` | read | Liveness + auth probe; `healthcheck` is the whoami: acting username + per-library book counts, totals, shelf count, server version |
 | `isbn_lookup` / `fetch_metadata_candidates` | read | External-provider metadata lookup / candidates with per-provider `ok`/`empty`/`disabled` status (review, then apply) |
-| `update_book_metadata` | write | Edit metadata — defaults to `REPLACE_WHEN_PROVIDED` (writes only included fields); `clear_fields` nulls single fields; `REPLACE_ALL` wipes omitted fields |
+| `update_book_metadata` | write | Edit arbitrary metadata — defaults to `REPLACE_WHEN_PROVIDED` (writes only included fields); `clear_fields` nulls single fields; `REPLACE_ALL` wipes omitted fields |
+| `edit_basic_metadata` | write | Set the common fields in one call — authors, title, subtitle, series (name/index/total), language, genres, OpenLibrary id, ASIN, Goodreads id, pages, publisher, published date, content rating, age rating (validated) |
 | `add_tags` / `remove_tags` / `add_categories` / `remove_categories` | write | Idempotent additive merges |
 | `bulk_update_metadata` | write | Per-book patches across many books; `dry_run=true` (default) previews the exact per-book changes without writing |
 | `bulk_set_read_status` | write | Set reading status in bulk |
