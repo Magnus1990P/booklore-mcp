@@ -6,7 +6,7 @@ pipeline publishes** — no pull request can ever push a container image.
 | Pipeline | File | Triggers | What it does |
 |---|---|---|---|
 | CI | `.github/workflows/ci.yml` | push to `main` or `develop`, pull requests to `main`, pushes of `v*` tags | lint, format check, mypy, pytest (Python 3.12 / 3.13 / 3.14), `pip-audit` dependency scan, Docker build + smoke test. Never publishes. |
-| Release | `.github/workflows/release.yml` | push to `main` (i.e. a merged PR) | verifies the release tag, builds the multi-arch image, pushes it to GHCR |
+| Release | `.github/workflows/release.yml` | push to `main` (i.e. a merged PR) | verifies the release tag, builds the multi-arch image, pushes it to GHCR, and comments the published tags on the merged PR |
 
 ## The flow: commit to release
 
@@ -14,28 +14,45 @@ pipeline publishes** — no pull request can ever push a container image.
 develop ──commit──▶ tag vX.Y.Z ──▶ PR develop → main ──▶ merge ──▶ push to main ──▶ release pipeline ──▶ GHCR image
 ```
 
-1. **Commit to `develop`.** Day-to-day work lands on `develop` (pushes there run
-   the CI pipeline). Dependabot's update PRs (Python deps via `uv.lock`, Dockerfile
-   base image) also target `develop` — see `.github/dependabot.yml`. When the
-   change is release-ready, bump `version` in `pyproject.toml` on `develop` and
-   commit that too.
-2. **Tag and commit the tag.** The tag must match the `pyproject.toml` version —
-   CI enforces this on tag pushes and the release pipeline re-checks it:
+### 1. Commit and push to `develop`, then tag the release
 
-   ```bash
-   git tag v0.2.0                 # version in pyproject.toml must be 0.2.0
-   git push origin develop v0.2.0
-   ```
+Day-to-day work lands on `develop` (pushes there run the CI pipeline).
+Dependabot's update PRs (Python deps via `uv.lock`, Dockerfile base image) also
+target `develop` — see `.github/dependabot.yml`.
 
-3. **Create a pull request to `main`** (`develop` → `main`). The CI pipeline runs
-   on the PR: lint + format, mypy, tests on 3.12–3.14, `pip-audit`, and a Docker
-   build + smoke test (the image must run as the non-root `app` user, every tool
-   must register, and the HTTP transport must answer an MCP `initialize`).
-   Superseded PR runs are cancelled; the merge itself is never interrupted.
-4. **Merge into `main`.** The merge pushes to `main`, which triggers the
-   **release pipeline** (`release.yml`). It verifies that tag `vX.Y.Z` exists,
-   then builds `linux/amd64` + `linux/arm64` (QEMU + Buildx) and pushes the image
-   to `ghcr.io/<owner>/booklore-mcp` (forks publish under their own owner).
+```bash
+# commit your work to develop and push it
+git checkout develop && git pull
+git add -A && git commit -m "feat: …"
+git push origin develop
+
+# when release-ready: bump the version with uv (updates pyproject.toml and
+# re-locks uv.lock), commit that, tag the release, and push branch + tag
+# together — the tag must match the version (CI enforces this on tag pushes
+# and the release pipeline re-checks it). `uv version --short` reads the
+# version back for the commit message and tag:
+$UV_version=$(uv version --bump patch --short)
+git add pyproject.toml uv.lock
+git commit -m "chore: bump version to ${$UV_version}"
+git tag "v$(uv version --short)"
+git push origin develop "v${$UV_version}"
+```
+
+### 2. Open the PR to `main`, merge it to publish
+
+The PR runs the CI pipeline (lint + format, mypy, tests on 3.12–3.14,
+`pip-audit`, Docker build + smoke test: non-root user, all tools register, HTTP
+answers an MCP `initialize`). Superseded PR runs are cancelled; the merge itself
+is never interrupted.
+
+```bash
+# generate the pull request develop -> main (or via the GitHub UI)
+gh pr create --base main --head develop --title "Release v0.2.0" --body "…"
+
+# merge it — the merge pushes to main, triggering release.yml, which builds
+# amd64+arm64 and publishes the image to ghcr.io/<owner>/booklore-mcp
+gh pr merge --merge    # then watch the "Release" workflow on the main branch
+```
 
 ## Published image tags
 
