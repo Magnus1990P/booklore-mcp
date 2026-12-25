@@ -63,12 +63,16 @@ MAX_SESSIONS = int(os.environ.get("BOOKLORE_MAX_SESSIONS", "64"))
 OAUTH_AUTHORIZATION_SERVER = os.environ.get("BOOKLORE_OAUTH_AUTHORIZATION_SERVER")
 # Cache TTL (seconds) for the upstream AS discovery document.
 OAUTH_METADATA_TTL = float(os.environ.get("BOOKLORE_OAUTH_METADATA_TTL", "300"))
-# Static PUBLIC OAuth client the facade hands out at /oauth2/register (instead of
-# proxying dynamic registration): PKCE-only, no secret — gateway SDKs refuse to send
-# credentials to a non-HTTPS token endpoint, and in-cluster traffic is plain HTTP.
-# (BOOKLORE_OAUTH_CLIENT_SECRET is no longer read; setting it in the deployment is
-# harmless but has no effect.)
+# Static OAuth client the facade hands out at /oauth2/register (instead of
+# proxying dynamic registration — Kanidm has no DCR). Confidential when
+# BOOKLORE_OAUTH_CLIENT_SECRET is set: the register answer then includes the
+# secret with token_endpoint_auth_method "client_secret_basic", and the gateway
+# sends it on the HTTPS token call, which the /oauth2/* proxy forwards unchanged.
+# Unset = public, PKCE-only (no secret, auth method "none") — gateway SDKs refuse
+# to send credentials to a non-HTTPS token endpoint, and in-cluster traffic is
+# plain HTTP.
 OAUTH_CLIENT_ID = os.environ.get("BOOKLORE_OAUTH_CLIENT_ID", "openclaw-mcp")
+OAUTH_CLIENT_SECRET = os.environ.get("BOOKLORE_OAUTH_CLIENT_SECRET")
 # MCP endpoint path (also where the 401 + WWW-Authenticate challenge is issued).
 MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
 # Per-request timeout (seconds). Metadata writes regenerate covers server-side and

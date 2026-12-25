@@ -194,11 +194,11 @@ for _path in _AS_WELL_KNOWN:
 
 @mcp.custom_route(_OAUTH2_PREFIX + "/register", methods=["POST"], include_in_schema=False)
 async def _oauth_register(request: Request) -> Response:
-    """Static client registration (oidc facade): answer with a PUBLIC, PKCE-only
-    client (no client_secret, token_endpoint_auth_method "none") instead of proxying
-    to the IdP. Public is deliberate: gateway SDKs refuse to send credentials to a
-    non-HTTPS token endpoint, and in-cluster traffic is plain HTTP — with no secret
-    in play, the token request carries no credentials and plain HTTP is fine."""
+    """Static client registration (oidc facade): answer with the configured static
+    client instead of proxying to the IdP — Kanidm has no DCR. Confidential when
+    BOOKLORE_OAUTH_CLIENT_SECRET is set (client_secret_basic; the gateway sends the
+    secret on the HTTPS token call, which _oauth_proxy forwards unchanged); public
+    PKCE-only otherwise (0.1.8 behaviour)."""
     if config.AUTH_MODE != "oidc":
         return Response(status_code=404)
     try:
@@ -207,18 +207,23 @@ async def _oauth_register(request: Request) -> Response:
             body = {}
     except Exception:
         body = {}
-    return JSONResponse(
-        {
-            "client_id": config.OAUTH_CLIENT_ID,
-            "client_id_issued_at": int(time.time()),
-            "client_name": body.get("client_name", config.OAUTH_CLIENT_ID),
-            "redirect_uris": body.get("redirect_uris", []),
-            "grant_types": body.get("grant_types", ["authorization_code", "refresh_token"]),
-            "response_types": body.get("response_types", ["code"]),
-            "token_endpoint_auth_method": "none",  # public client: PKCE only, no secret
-            "scope": body.get("scope", "openid profile email"),
-        }
-    )
+    resp = {
+        "client_id": config.OAUTH_CLIENT_ID,
+        "client_id_issued_at": int(time.time()),
+        "client_name": body.get("client_name", config.OAUTH_CLIENT_ID),
+        "redirect_uris": body.get("redirect_uris", []),
+        "grant_types": body.get("grant_types", ["authorization_code", "refresh_token"]),
+        "response_types": body.get("response_types", ["code"]),
+        "scope": body.get("scope", "openid profile email"),
+    }
+    secret = config.OAUTH_CLIENT_SECRET
+    if secret:
+        resp["client_secret"] = secret
+        resp["client_secret_expires_at"] = 0  # never expires
+        resp["token_endpoint_auth_method"] = "client_secret_basic"
+    else:
+        resp["token_endpoint_auth_method"] = "none"  # public client: PKCE only, no secret
+    return JSONResponse(resp)
 
 
 @mcp.custom_route(_OAUTH2_PREFIX + "/{path:path}", methods=["GET", "POST"], include_in_schema=False)
@@ -229,8 +234,10 @@ async def _oauth_proxy(request: Request) -> Response:
     tokens: never logged. Mapping:
       /oauth2/token                     -> <IdP origin>/oauth2/token (Kanidm's token
                                            endpoint is host-global, not client-scoped);
-                                           the client is public (PKCE, no secret), so
-                                           no credentials are ever injected here.
+                                           the facade never injects credentials — a
+                                           caller-supplied Authorization header
+                                           (client_secret_basic in confidential mode)
+                                           is forwarded unchanged.
       /oauth2/openid/<client>/<path>    -> <IdP origin>/oauth2/openid/<client>/<path>
       /oauth2/<other> (jwks, userinfo)  -> <client AS>/<other>  (client-scoped paths)"""
     upstream = _upstream_as()
