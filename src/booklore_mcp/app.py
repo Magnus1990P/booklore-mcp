@@ -9,12 +9,14 @@ pull in before the server runs.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastmcp import FastMCP
@@ -146,9 +148,12 @@ async def _oauth_protected_resource(request: Request) -> Response:
 async def _as_metadata(request: Request) -> Response:
     """AS discovery on our own origin: fetch the upstream IdP's
     openid-configuration, then rewrite it for same-origin clients — `issuer` and
-    every endpoint URL that lives under the upstream AS become our own
-    /oauth2/* paths (proxied by _oauth_proxy); `authorization_endpoint` stays on
-    the IdP, because that hop is done by the user's browser, not the gateway."""
+    every endpoint URL on the IdP's HOST become this server's own paths (proxied by
+    _oauth_proxy / answered statically for /register), EXCEPT `authorization_endpoint`
+    and any `/ui/*` URL, which stay on the IdP because that hop is done by the user's
+    browser, not the gateway. token/registration endpoints collapse to our short
+    /oauth2/token and /oauth2/register forms; registration_endpoint is added when
+    the upstream doc lacks it (we answer /register statically)."""
     upstream = _upstream_as()
     if config.AUTH_MODE != "oidc" or not upstream:
         return Response(status_code=404)
@@ -159,13 +164,25 @@ async def _as_metadata(request: Request) -> Response:
             status_code=502,
         )
     base = _facade_base(request)
+    up = urlsplit(upstream)
     out = dict(cfg)
     out["issuer"] = base  # SDKs validate issuer against the discovery URL — must be self
     for key, value in list(out.items()):
-        if key == "authorization_endpoint":
+        if not isinstance(value, str) or "://" not in value:
+            continue
+        v = urlsplit(value)
+        if v.netloc != up.netloc:
+            continue  # not on the IdP host — leave alone
+        if key == "authorization_endpoint" or "/ui/" in v.path:
             continue  # browser hop — stays on the IdP
-        if isinstance(value, str) and value.startswith(upstream + "/"):
-            out[key] = base + _OAUTH2_PREFIX + value[len(upstream) :]
+        if key == "token_endpoint":
+            out[key] = base + _OAUTH2_PREFIX + "/token"
+        elif key == "registration_endpoint":
+            out[key] = base + _OAUTH2_PREFIX + "/register"
+        else:
+            out[key] = base + v.path  # keep the IdP path; the proxy maps it back
+    if not out.get("registration_endpoint"):
+        out["registration_endpoint"] = base + _OAUTH2_PREFIX + "/register"
     return JSONResponse(out)
 
 
@@ -176,24 +193,85 @@ for _path in _AS_WELL_KNOWN:
     )
 
 
+@mcp.custom_route(_OAUTH2_PREFIX + "/register", methods=["POST"], include_in_schema=False)
+async def _oauth_register(request: Request) -> Response:
+    """Static client registration (oidc facade): answer with the configured static
+    client instead of proxying to the IdP — the gateway SDK just needs a client_id
+    and secret. 501 when BOOKLORE_OAUTH_CLIENT_SECRET is not set."""
+    if config.AUTH_MODE != "oidc":
+        return Response(status_code=404)
+    secret = config.OAUTH_CLIENT_SECRET
+    if not secret:
+        return JSONResponse(
+            {
+                "error": "server_error",
+                "detail": "BOOKLORE_OAUTH_CLIENT_SECRET is not set — cannot issue the client",
+            },
+            status_code=501,
+        )
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+    return JSONResponse(
+        {
+            "client_id": config.OAUTH_CLIENT_ID,
+            "client_secret": secret,
+            "client_id_issued_at": int(time.time()),
+            "client_secret_expires_at": 0,  # never expires
+            "client_name": body.get("client_name", config.OAUTH_CLIENT_ID),
+            "redirect_uris": body.get("redirect_uris", []),
+            "grant_types": body.get("grant_types", ["authorization_code", "refresh_token"]),
+            "response_types": body.get("response_types", ["code"]),
+            "token_endpoint_auth_method": "client_secret_basic",
+            "scope": body.get("scope", "openid profile email"),
+        }
+    )
+
+
 @mcp.custom_route(_OAUTH2_PREFIX + "/{path:path}", methods=["GET", "POST"], include_in_schema=False)
 async def _oauth_proxy(request: Request) -> Response:
-    """Proxy /oauth2/* (token, register, jwks, userinfo, …) to the same path on the
-    upstream IdP AS. The target is fixed (the configured AS) — only the path suffix
-    varies, and it is sanitized — so this is a controlled facade, not open SSRF.
-    Request/response bodies may carry codes and tokens: never logged."""
+    """Proxy /oauth2/* to the upstream IdP. The target is fixed (the configured AS or
+    its host) — only the path suffix varies, and it is sanitized — so this is a
+    controlled facade, not open SSRF. Request/response bodies may carry codes and
+    tokens: never logged. Mapping:
+      /oauth2/token                     -> <IdP origin>/oauth2/token (Kanidm's token
+                                           endpoint is host-global, not client-scoped);
+                                           if the caller sent no Authorization header,
+                                           the static client secret is injected as
+                                           client_secret_basic.
+      /oauth2/openid/<client>/<path>    -> <IdP origin>/oauth2/openid/<client>/<path>
+      /oauth2/<other> (jwks, userinfo)  -> <client AS>/<other>  (client-scoped paths)"""
     upstream = _upstream_as()
     if config.AUTH_MODE != "oidc" or not upstream:
         return Response(status_code=404)
     suffix = str(request.path_params["path"])
     if not suffix or ".." in suffix:
         return Response(status_code=404)
-    target = f"{upstream}/{suffix}"
+    up = urlsplit(upstream)
+    idp_origin = f"{up.scheme}://{up.netloc}"
+    if suffix == "token":
+        target = f"{idp_origin}{_OAUTH2_PREFIX}/token"
+    elif suffix.startswith("openid/"):
+        target = f"{idp_origin}{_OAUTH2_PREFIX}/{suffix}"
+    else:
+        target = f"{upstream}/{suffix}"
     fwd_headers = {
         k: v
         for k, v in request.headers.items()
         if k.lower() in {"content-type", "accept", "authorization"}
     }
+    if (
+        suffix == "token"
+        and config.OAUTH_CLIENT_SECRET
+        and "authorization" not in {k.lower() for k in fwd_headers}
+    ):
+        cred = base64.b64encode(
+            f"{config.OAUTH_CLIENT_ID}:{config.OAUTH_CLIENT_SECRET}".encode()
+        ).decode()
+        fwd_headers["authorization"] = f"Basic {cred}"
     body = await request.body()
     try:
         resp = await _oauth_client().request(
