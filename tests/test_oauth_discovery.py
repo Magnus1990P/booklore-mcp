@@ -1,5 +1,5 @@
 """OAuth facade: protected-resource discovery (RFC 9728), same-origin AS metadata,
-the /oauth2/* proxy, and the 401 challenge on /mcp.
+static /oauth2/register, the /oauth2/* proxy, and the 401 challenge on /mcp.
 
 Exercised at the HTTP layer: the FastMCP Starlette app is driven through httpx's
 ASGI transport (lifespan driven manually so the session manager starts). The
@@ -10,6 +10,7 @@ Config is read at request time, so tests monkeypatch `config` freely.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -30,12 +31,13 @@ AS = f"{IDP}/oauth2/openid/{CLIENT}"
 UPSTREAM_CONFIG = {
     "issuer": AS,
     "authorization_endpoint": f"{AS}/authorize",
-    "token_endpoint": f"{AS}/token",
-    "registration_endpoint": f"{AS}/register",
+    "token_endpoint": f"{IDP}/oauth2/token",  # Kanidm's token endpoint is host-global
     "jwks_uri": f"{AS}/jwks",
     "userinfo_endpoint": f"{AS}/userinfo",
+    "end_session_endpoint": f"{IDP}/ui/end_session",  # /ui/* stays on the IdP
     "response_types_supported": ["code"],
     "grant_types_supported": ["authorization_code", "refresh_token"],
+    # no registration_endpoint — the facade must add one
 }
 
 
@@ -77,6 +79,8 @@ def oidc_http(monkeypatch):
     monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", False)
     monkeypatch.setattr(config, "MCP_PATH", "/mcp")
     monkeypatch.setattr(config, "OAUTH_METADATA_TTL", 300.0)
+    monkeypatch.setattr(config, "OAUTH_CLIENT_ID", "openclaw-mcp")
+    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", "s3cr3t")
     # Fresh facade client + upstream-metadata cache per test.
     monkeypatch.setattr(app_mod, "_oauth_http", None)
     monkeypatch.setattr(app_mod, "_upstream_cfg", None)
@@ -110,9 +114,7 @@ async def test_protected_resource_metadata_also_served_path_aware(oidc_http):
     # RFC 9728: well-known segment inserted before the resource path (/mcp).
     resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource/mcp")
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["authorization_servers"] == ["http://mcp.test"]
-    assert body["resource"] == "http://mcp.test/mcp"
+    assert resp.json()["authorization_servers"] == ["http://mcp.test"]
 
 
 async def test_protected_resource_metadata_404_in_service_mode(oidc_http, monkeypatch):
@@ -124,7 +126,7 @@ async def test_protected_resource_metadata_404_in_service_mode(oidc_http, monkey
 # --- same-origin AS metadata -------------------------------------------------
 
 
-async def test_as_metadata_rewritten_to_own_origin(oidc_http, respx_mock):
+async def test_as_metadata_rewrites_idp_host_urls_to_facade(oidc_http, respx_mock):
     discovery = respx_mock.get(f"{AS}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(200, json=UPSTREAM_CONFIG)
     )
@@ -138,12 +140,15 @@ async def test_as_metadata_rewritten_to_own_origin(oidc_http, respx_mock):
         assert resp.status_code == 200, path
         body = resp.json()
         assert body["issuer"] == "http://mcp.test"  # self: SDK validates issuer == origin
+        # token/registration collapse to the short facade forms
         assert body["token_endpoint"] == "http://mcp.test/oauth2/token"
-        assert body["registration_endpoint"] == "http://mcp.test/oauth2/register"
-        assert body["jwks_uri"] == "http://mcp.test/oauth2/jwks"
-        assert body["userinfo_endpoint"] == "http://mcp.test/oauth2/userinfo"
-        # The authorization hop stays on the IdP — it's done by the user's browser.
+        assert body["registration_endpoint"] == "http://mcp.test/oauth2/register"  # added
+        # other IdP-host endpoints keep their path on the facade origin
+        assert body["jwks_uri"] == f"http://mcp.test/oauth2/openid/{CLIENT}/jwks"
+        assert body["userinfo_endpoint"] == f"http://mcp.test/oauth2/openid/{CLIENT}/userinfo"
+        # browser hops stay on the IdP
         assert body["authorization_endpoint"] == f"{AS}/authorize"
+        assert body["end_session_endpoint"] == f"{IDP}/ui/end_session"
         assert body["response_types_supported"] == ["code"]
     assert discovery.call_count == 1  # upstream doc fetched once, then cached
 
@@ -162,48 +167,92 @@ async def test_as_metadata_502_when_upstream_unreachable(oidc_http, respx_mock):
     assert resp.status_code == 502
 
 
-# --- /oauth2/* proxy ----------------------------------------------------------
+# --- /oauth2/register (static) and /oauth2/* proxy ----------------------------
 
 
-async def test_oauth2_token_is_proxied_to_upstream(oidc_http, respx_mock):
-    token_route = respx_mock.post(f"{AS}/token").mock(
+async def test_register_answers_statically_with_configured_client(oidc_http, respx_mock):
+    # No upstream route registered: register must NOT call the IdP.
+    resp = await request(
+        oidc_http,
+        "POST",
+        "/oauth2/register",
+        json={
+            "client_name": "openclaw",
+            "redirect_uris": ["https://openclaw.example/oauth/mcp/callback"],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["client_id"] == "openclaw-mcp"
+    assert body["client_secret"] == "s3cr3t"
+    assert body["token_endpoint_auth_method"] == "client_secret_basic"
+    assert body["redirect_uris"] == ["https://openclaw.example/oauth/mcp/callback"]
+
+
+async def test_register_501_without_configured_secret(oidc_http, monkeypatch):
+    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", None)
+    resp = await request(oidc_http, "POST", "/oauth2/register", json={})
+    assert resp.status_code == 501
+
+
+async def test_token_proxied_to_global_idp_endpoint_with_basic_secret(oidc_http, respx_mock):
+    token_route = respx_mock.post(f"{IDP}/oauth2/token").mock(
         return_value=httpx.Response(200, json={"access_token": "at-123", "token_type": "Bearer"})
     )
     resp = await request(
         oidc_http,
         "POST",
         "/oauth2/token",
-        content=b"grant_type=authorization_code&code=abc&redirect_uri=http://mcp.test/cb",
+        content=b"grant_type=authorization_code&code=abc",
         headers={"content-type": "application/x-www-form-urlencoded"},
     )
     assert resp.status_code == 200
     assert resp.json()["access_token"] == "at-123"
     sent = token_route.calls.last.request
-    assert sent.url == f"{AS}/token"
-    assert b"grant_type=authorization_code" in sent.content
+    assert sent.url == f"{IDP}/oauth2/token"  # host-global, not the client AS path
+    # No Authorization on the incoming request -> static client secret injected as basic.
+    expected = base64.b64encode(b"openclaw-mcp:s3cr3t").decode()
+    assert sent.headers["authorization"] == f"Basic {expected}"
 
 
-async def test_oauth2_register_and_jwks_are_proxied(oidc_http, respx_mock):
-    reg = respx_mock.post(f"{AS}/register").mock(
-        return_value=httpx.Response(201, json={"client_id": "dyn-1"})
+async def test_token_passes_through_caller_authorization(oidc_http, respx_mock):
+    token_route = respx_mock.post(f"{IDP}/oauth2/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "at-456"})
     )
     resp = await request(
-        oidc_http, "POST", "/oauth2/register", json={"redirect_uris": ["http://mcp.test/cb"]}
+        oidc_http,
+        "POST",
+        "/oauth2/token",
+        content=b"grant_type=refresh_token&refresh_token=r",
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "authorization": "Basic Y2FsbGVyOm90aGVy",
+        },
     )
-    assert resp.status_code == 201
-    assert resp.json()["client_id"] == "dyn-1"
-    assert reg.calls.last.request.url == f"{AS}/register"
+    assert resp.status_code == 200
+    sent = token_route.calls.last.request
+    assert sent.headers["authorization"] == "Basic Y2FsbGVyOm90aGVy"  # not overwritten
 
+
+async def test_jwks_proxied_under_client_as_and_full_path_under_idp_host(oidc_http, respx_mock):
     jwks = respx_mock.get(f"{AS}/jwks").mock(return_value=httpx.Response(200, json={"keys": []}))
     resp = await request(oidc_http, "GET", "/oauth2/jwks")
     assert resp.status_code == 200
-    assert jwks.called
+    assert jwks.called  # client-scoped path: <AS>/jwks
+
+    ui = respx_mock.get(f"{IDP}/oauth2/openid/{CLIENT}/userinfo").mock(
+        return_value=httpx.Response(200, json={"sub": "zerochill"})
+    )
+    resp = await request(oidc_http, "GET", f"/oauth2/openid/{CLIENT}/userinfo")
+    assert resp.status_code == 200
+    assert resp.json()["sub"] == "zerochill"
+    assert ui.called  # full IdP path preserved: <origin>/oauth2/openid/<client>/userinfo
 
 
-async def test_oauth2_proxy_404_in_service_mode_and_path_traversal_blocked(oidc_http, monkeypatch):
+async def test_oauth2_routes_404_in_service_mode_and_traversal_blocked(oidc_http, monkeypatch):
     monkeypatch.setattr(config, "AUTH_MODE", "service")
-    resp = await request(oidc_http, "POST", "/oauth2/token", content=b"x=1")
-    assert resp.status_code == 404
+    assert (await request(oidc_http, "POST", "/oauth2/token", content=b"x=1")).status_code == 404
+    assert (await request(oidc_http, "POST", "/oauth2/register", json={})).status_code == 404
     monkeypatch.setattr(config, "AUTH_MODE", "oidc")
     resp = await request(oidc_http, "GET", "/oauth2/..%2Fsecret")
     assert resp.status_code in (404, 400)

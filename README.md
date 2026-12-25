@@ -59,7 +59,9 @@ Kanidm), instead of the single service account:
 | `BOOKLORE_ALLOWED_USERS` | empty | comma-separated allowlist; any other valid token is rejected before any BookLore call (server-side "only these OpenClaw users may use the agent") |
 | `BOOKLORE_ALLOW_SERVICE_FALLBACK` | `true` | requests without a token run as the service account (your admin account for library-wide jobs); `false` requires a token on every request. An invalid *presented* token is always rejected, never downgraded |
 | `BOOKLORE_SESSION_TTL` / `BOOKLORE_MAX_SESSIONS` | `3600` / `64` | per-token session cache bounds (idle TTL s, LRU); tokens are keyed by SHA-256 and never logged |
-| `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | authorization server advertised in the OAuth discovery metadata (below) |
+| `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | upstream IdP authorization server the facade fetches discovery from and proxies to (below) |
+| `BOOKLORE_OAUTH_CLIENT_ID` / `BOOKLORE_OAUTH_CLIENT_SECRET` | `openclaw-mcp` / — | static OAuth client handed out at `/oauth2/register` and used as `client_secret_basic` on `/oauth2/token` |
+| `BOOKLORE_OAUTH_METADATA_TTL` | `300` | cache TTL (s) for the upstream AS discovery document |
 
 **OAuth facade (for gateways like OpenClaw).** In oidc mode the HTTP transport acts
 as a **same-origin authorization-server facade**, because gateway SDKs lock every
@@ -73,13 +75,20 @@ OAuth fetch to the MCP server's own origin (SSRF policy):
   (plus their `/mcp`-suffixed variants) serve the **upstream IdP's** discovery
   document fetched server-side from
   `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` (default: `BOOKLORE_OIDC_USERINFO_URL` minus
-  `/userinfo`), rewritten so `issuer`, `token_endpoint`, `registration_endpoint`,
-  `jwks_uri`, `userinfo_endpoint`, … all point at this server's own `/oauth2/*`
-  paths — except `authorization_endpoint`, which stays on the IdP (that hop is
-  the user's browser). Upstream doc cached for `BOOKLORE_OAUTH_METADATA_TTL`
-  (default `300`s);
-- `GET|POST /oauth2/*` (token, register, jwks, userinfo, …) is proxied to the same
-  path on the upstream AS (fixed target — a controlled facade, not open SSRF);
+  `/userinfo`), rewritten so `issuer` and **every endpoint URL on the IdP's host**
+  point at this server's own origin (full IdP path preserved) — except
+  `authorization_endpoint` and `/ui/*` URLs, which stay on the IdP (browser hop).
+  `token_endpoint`/`registration_endpoint` collapse to the short `/oauth2/token` and
+  `/oauth2/register` forms, and `registration_endpoint` is added when the upstream
+  doc lacks it. Upstream doc cached for `BOOKLORE_OAUTH_METADATA_TTL` (default `300`s);
+- `POST /oauth2/register` answers **statically** with the configured client
+  (`BOOKLORE_OAUTH_CLIENT_ID`, default `openclaw-mcp`, + `BOOKLORE_OAUTH_CLIENT_SECRET`)
+  instead of proxying dynamic registration — 501 if the secret is unset;
+- `POST /oauth2/token` is proxied to the IdP's **host-global** `/oauth2/token` (not the
+  client-scoped AS path), injecting the static client secret as `client_secret_basic`
+  when the caller sends no `Authorization` header; other `/oauth2/*` paths (jwks,
+  userinfo, full `openid/<client>/…` paths) are proxied to the upstream AS (fixed
+  target, path-sanitized — a controlled facade, not open SSRF);
 - when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false`, `/mcp` answers tokenless requests
   with `401` + `WWW-Authenticate: Bearer resource_metadata=…`, which starts the
   client's OAuth flow. With the fallback enabled (default), tokenless requests
