@@ -9,7 +9,6 @@ pull in before the server runs.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import time
@@ -195,20 +194,13 @@ for _path in _AS_WELL_KNOWN:
 
 @mcp.custom_route(_OAUTH2_PREFIX + "/register", methods=["POST"], include_in_schema=False)
 async def _oauth_register(request: Request) -> Response:
-    """Static client registration (oidc facade): answer with the configured static
-    client instead of proxying to the IdP — the gateway SDK just needs a client_id
-    and secret. 501 when BOOKLORE_OAUTH_CLIENT_SECRET is not set."""
+    """Static client registration (oidc facade): answer with a PUBLIC, PKCE-only
+    client (no client_secret, token_endpoint_auth_method "none") instead of proxying
+    to the IdP. Public is deliberate: gateway SDKs refuse to send credentials to a
+    non-HTTPS token endpoint, and in-cluster traffic is plain HTTP — with no secret
+    in play, the token request carries no credentials and plain HTTP is fine."""
     if config.AUTH_MODE != "oidc":
         return Response(status_code=404)
-    secret = config.OAUTH_CLIENT_SECRET
-    if not secret:
-        return JSONResponse(
-            {
-                "error": "server_error",
-                "detail": "BOOKLORE_OAUTH_CLIENT_SECRET is not set — cannot issue the client",
-            },
-            status_code=501,
-        )
     try:
         body = await request.json()
         if not isinstance(body, dict):
@@ -218,14 +210,12 @@ async def _oauth_register(request: Request) -> Response:
     return JSONResponse(
         {
             "client_id": config.OAUTH_CLIENT_ID,
-            "client_secret": secret,
             "client_id_issued_at": int(time.time()),
-            "client_secret_expires_at": 0,  # never expires
             "client_name": body.get("client_name", config.OAUTH_CLIENT_ID),
             "redirect_uris": body.get("redirect_uris", []),
             "grant_types": body.get("grant_types", ["authorization_code", "refresh_token"]),
             "response_types": body.get("response_types", ["code"]),
-            "token_endpoint_auth_method": "client_secret_basic",
+            "token_endpoint_auth_method": "none",  # public client: PKCE only, no secret
             "scope": body.get("scope", "openid profile email"),
         }
     )
@@ -239,9 +229,8 @@ async def _oauth_proxy(request: Request) -> Response:
     tokens: never logged. Mapping:
       /oauth2/token                     -> <IdP origin>/oauth2/token (Kanidm's token
                                            endpoint is host-global, not client-scoped);
-                                           if the caller sent no Authorization header,
-                                           the static client secret is injected as
-                                           client_secret_basic.
+                                           the client is public (PKCE, no secret), so
+                                           no credentials are ever injected here.
       /oauth2/openid/<client>/<path>    -> <IdP origin>/oauth2/openid/<client>/<path>
       /oauth2/<other> (jwks, userinfo)  -> <client AS>/<other>  (client-scoped paths)"""
     upstream = _upstream_as()
@@ -263,15 +252,6 @@ async def _oauth_proxy(request: Request) -> Response:
         for k, v in request.headers.items()
         if k.lower() in {"content-type", "accept", "authorization"}
     }
-    if (
-        suffix == "token"
-        and config.OAUTH_CLIENT_SECRET
-        and "authorization" not in {k.lower() for k in fwd_headers}
-    ):
-        cred = base64.b64encode(
-            f"{config.OAUTH_CLIENT_ID}:{config.OAUTH_CLIENT_SECRET}".encode()
-        ).decode()
-        fwd_headers["authorization"] = f"Basic {cred}"
     body = await request.body()
     try:
         resp = await _oauth_client().request(

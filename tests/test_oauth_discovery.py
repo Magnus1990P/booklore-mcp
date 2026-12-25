@@ -10,7 +10,6 @@ Config is read at request time, so tests monkeypatch `config` freely.
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -80,7 +79,6 @@ def oidc_http(monkeypatch):
     monkeypatch.setattr(config, "MCP_PATH", "/mcp")
     monkeypatch.setattr(config, "OAUTH_METADATA_TTL", 300.0)
     monkeypatch.setattr(config, "OAUTH_CLIENT_ID", "openclaw-mcp")
-    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", "s3cr3t")
     # Fresh facade client + upstream-metadata cache per test.
     monkeypatch.setattr(app_mod, "_oauth_http", None)
     monkeypatch.setattr(app_mod, "_upstream_cfg", None)
@@ -170,7 +168,7 @@ async def test_as_metadata_502_when_upstream_unreachable(oidc_http, respx_mock):
 # --- /oauth2/register (static) and /oauth2/* proxy ----------------------------
 
 
-async def test_register_answers_statically_with_configured_client(oidc_http, respx_mock):
+async def test_register_answers_statically_with_public_pkce_client(oidc_http, respx_mock):
     # No upstream route registered: register must NOT call the IdP.
     resp = await request(
         oidc_http,
@@ -184,18 +182,12 @@ async def test_register_answers_statically_with_configured_client(oidc_http, res
     assert resp.status_code == 200
     body = resp.json()
     assert body["client_id"] == "openclaw-mcp"
-    assert body["client_secret"] == "s3cr3t"
-    assert body["token_endpoint_auth_method"] == "client_secret_basic"
+    assert "client_secret" not in body  # public client: PKCE only, no credentials
+    assert body["token_endpoint_auth_method"] == "none"
     assert body["redirect_uris"] == ["https://openclaw.example/oauth/mcp/callback"]
 
 
-async def test_register_501_without_configured_secret(oidc_http, monkeypatch):
-    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", None)
-    resp = await request(oidc_http, "POST", "/oauth2/register", json={})
-    assert resp.status_code == 501
-
-
-async def test_token_proxied_to_global_idp_endpoint_with_basic_secret(oidc_http, respx_mock):
+async def test_token_proxied_to_global_idp_endpoint_without_credentials(oidc_http, respx_mock):
     token_route = respx_mock.post(f"{IDP}/oauth2/token").mock(
         return_value=httpx.Response(200, json={"access_token": "at-123", "token_type": "Bearer"})
     )
@@ -203,16 +195,17 @@ async def test_token_proxied_to_global_idp_endpoint_with_basic_secret(oidc_http,
         oidc_http,
         "POST",
         "/oauth2/token",
-        content=b"grant_type=authorization_code&code=abc",
+        content=b"grant_type=authorization_code&code=abc&code_verifier=pkce",
         headers={"content-type": "application/x-www-form-urlencoded"},
     )
     assert resp.status_code == 200
     assert resp.json()["access_token"] == "at-123"
     sent = token_route.calls.last.request
     assert sent.url == f"{IDP}/oauth2/token"  # host-global, not the client AS path
-    # No Authorization on the incoming request -> static client secret injected as basic.
-    expected = base64.b64encode(b"openclaw-mcp:s3cr3t").decode()
-    assert sent.headers["authorization"] == f"Basic {expected}"
+    # Public client: no secret exists, so nothing is injected — the token request
+    # carries no credentials (which is what makes plain-HTTP in-cluster OK).
+    assert "authorization" not in sent.headers
+    assert b"code_verifier=pkce" in sent.content
 
 
 async def test_token_passes_through_caller_authorization(oidc_http, respx_mock):

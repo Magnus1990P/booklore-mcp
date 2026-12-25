@@ -60,7 +60,7 @@ Kanidm), instead of the single service account:
 | `BOOKLORE_ALLOW_SERVICE_FALLBACK` | `true` | requests without a token run as the service account (your admin account for library-wide jobs); `false` requires a token on every request. An invalid *presented* token is always rejected, never downgraded |
 | `BOOKLORE_SESSION_TTL` / `BOOKLORE_MAX_SESSIONS` | `3600` / `64` | per-token session cache bounds (idle TTL s, LRU); tokens are keyed by SHA-256 and never logged |
 | `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | upstream IdP authorization server the facade fetches discovery from and proxies to (below) |
-| `BOOKLORE_OAUTH_CLIENT_ID` / `BOOKLORE_OAUTH_CLIENT_SECRET` | `openclaw-mcp` / — | static OAuth client handed out at `/oauth2/register` and used as `client_secret_basic` on `/oauth2/token` |
+| `BOOKLORE_OAUTH_CLIENT_ID` | `openclaw-mcp` | public (PKCE-only) client id handed out at `/oauth2/register`; `BOOKLORE_OAUTH_CLIENT_SECRET` is no longer read (harmless if still set) |
 | `BOOKLORE_OAUTH_METADATA_TTL` | `300` | cache TTL (s) for the upstream AS discovery document |
 
 **OAuth facade (for gateways like OpenClaw).** In oidc mode the HTTP transport acts
@@ -81,14 +81,16 @@ OAuth fetch to the MCP server's own origin (SSRF policy):
   `token_endpoint`/`registration_endpoint` collapse to the short `/oauth2/token` and
   `/oauth2/register` forms, and `registration_endpoint` is added when the upstream
   doc lacks it. Upstream doc cached for `BOOKLORE_OAUTH_METADATA_TTL` (default `300`s);
-- `POST /oauth2/register` answers **statically** with the configured client
-  (`BOOKLORE_OAUTH_CLIENT_ID`, default `openclaw-mcp`, + `BOOKLORE_OAUTH_CLIENT_SECRET`)
-  instead of proxying dynamic registration — 501 if the secret is unset;
+- `POST /oauth2/register` answers **statically** with a **public, PKCE-only client**
+  (`BOOKLORE_OAUTH_CLIENT_ID`, default `openclaw-mcp`; no `client_secret`,
+  `token_endpoint_auth_method: "none"`) instead of proxying dynamic registration.
+  Public is deliberate: gateway SDKs refuse to send credentials to a non-HTTPS token
+  endpoint, and in-cluster traffic is plain HTTP — with no secret in play the token
+  request carries no credentials;
 - `POST /oauth2/token` is proxied to the IdP's **host-global** `/oauth2/token` (not the
-  client-scoped AS path), injecting the static client secret as `client_secret_basic`
-  when the caller sends no `Authorization` header; other `/oauth2/*` paths (jwks,
-  userinfo, full `openid/<client>/…` paths) are proxied to the upstream AS (fixed
-  target, path-sanitized — a controlled facade, not open SSRF);
+  client-scoped AS path) with no credential injection (public client); other
+  `/oauth2/*` paths (jwks, userinfo, full `openid/<client>/…` paths) are proxied to
+  the upstream AS (fixed target, path-sanitized — a controlled facade, not open SSRF);
 - when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false`, `/mcp` answers tokenless requests
   with `401` + `WWW-Authenticate: Bearer resource_metadata=…`, which starts the
   client's OAuth flow. With the fallback enabled (default), tokenless requests

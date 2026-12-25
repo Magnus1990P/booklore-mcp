@@ -61,10 +61,11 @@ Key internals to know before editing:
   AS (`BOOKLORE_OAUTH_AUTHORIZATION_SERVER` or userinfo URL minus `/userinfo`) and
   rewritten so all IdP-host endpoint URLs point at the facade origin — except
   `authorization_endpoint` and `/ui/*` (browser hop); `token_endpoint`/`registration_endpoint`
-  collapse to `/oauth2/token` + `/oauth2/register` (register answered statically from
-  `BOOKLORE_OAUTH_CLIENT_ID`/`BOOKLORE_OAUTH_CLIENT_SECRET`; token proxied to the IdP's
-  host-global `/oauth2/token` with client_secret_basic injection), other `/oauth2/*`
-  proxied to the upstream AS (fixed target, path-sanitized); and, when the service fallback is
+  collapse to `/oauth2/token` + `/oauth2/register` (register answered statically with a
+  public PKCE-only client from `BOOKLORE_OAUTH_CLIENT_ID` — no secret, auth method
+  "none"; token proxied to the IdP's host-global `/oauth2/token` with no credential
+  injection), other `/oauth2/*` proxied to the upstream AS (fixed target,
+  path-sanitized); and, when the service fallback is
   disabled, a 401 + `WWW-Authenticate` challenge on the MCP path via
   `OAuthChallengeMiddleware` — that is what lets a gateway (e.g. OpenClaw) run the
   per-requester OAuth flow.
