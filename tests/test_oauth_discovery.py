@@ -79,6 +79,7 @@ def oidc_http(monkeypatch):
     monkeypatch.setattr(config, "MCP_PATH", "/mcp")
     monkeypatch.setattr(config, "OAUTH_METADATA_TTL", 300.0)
     monkeypatch.setattr(config, "OAUTH_CLIENT_ID", "openclaw-mcp")
+    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", None)
     # Fresh facade client + upstream-metadata cache per test.
     monkeypatch.setattr(app_mod, "_oauth_http", None)
     monkeypatch.setattr(app_mod, "_upstream_cfg", None)
@@ -185,6 +186,43 @@ async def test_register_answers_statically_with_public_pkce_client(oidc_http, re
     assert "client_secret" not in body  # public client: PKCE only, no credentials
     assert body["token_endpoint_auth_method"] == "none"
     assert body["redirect_uris"] == ["https://openclaw.example/oauth/mcp/callback"]
+
+
+async def test_register_confidential_when_secret_configured(oidc_http, monkeypatch, respx_mock):
+    # No upstream route registered: register must NOT call the IdP.
+    monkeypatch.setattr(config, "OAUTH_CLIENT_SECRET", "s3cr3t")
+    resp = await request(
+        oidc_http,
+        "POST",
+        "/oauth2/register",
+        json={
+            "client_name": "openclaw",
+            "redirect_uris": ["https://openclaw.example/oauth/mcp/callback"],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["client_id"] == "openclaw-mcp"
+    assert body["client_secret"] == "s3cr3t"  # confidential client: secret in the answer
+    assert body["client_secret_expires_at"] == 0  # never expires
+    assert body["token_endpoint_auth_method"] == "client_secret_basic"
+    # The gateway sends the secret on the token call; the proxy forwards it unchanged.
+    token_route = respx_mock.post(f"{IDP}/oauth2/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "at-789"})
+    )
+    resp = await request(
+        oidc_http,
+        "POST",
+        "/oauth2/token",
+        content=b"grant_type=authorization_code&code=abc&code_verifier=pkce",
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "authorization": "Basic b3BlbmNsYXctbWNwOnMzY3Iz",
+        },
+    )
+    assert resp.status_code == 200
+    sent = token_route.calls.last.request
+    assert sent.headers["authorization"] == "Basic b3BlbmNsYXctbWNwOnMzY3Iz"
 
 
 async def test_token_proxied_to_global_idp_endpoint_without_credentials(oidc_http, respx_mock):
