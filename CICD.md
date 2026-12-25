@@ -37,6 +37,10 @@ happens on the PR to `main`). Dependabot's update PRs (Python deps via
 `.github/dependabot.yml`.
 
 ```bash
+# Run the CI checks before pushing
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
+uv run fastmcp list server.py   # every tool registers
+
 # commit your work to develop and push it
 git checkout develop && git pull
 git add -A && git commit -m "feat: …"
@@ -111,13 +115,5 @@ Build locally instead with `docker build -t booklore-mcp .`.
   tag, and release runs are never cancelled mid-flight (an interrupted push
   would leave a half-written image manifest).
 
-## Local gate
-
-Run the same checks CI runs before pushing:
-
-```bash
-uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
-uv run fastmcp list server.py   # every tool registers
-```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev loop and testing conventions.
