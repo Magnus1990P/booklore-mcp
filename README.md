@@ -62,7 +62,9 @@ Kanidm), instead of the single service account:
 | `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | authorization server advertised in the OAuth discovery metadata (below) |
 
 **OAuth discovery (for gateways like OpenClaw).** In oidc mode the HTTP transport
-also serves RFC 9728 discovery: `GET /.well-known/oauth-protected-resource` returns
+also serves RFC 9728 discovery at both the root and the path-aware URL —
+`GET /.well-known/oauth-protected-resource` and
+`GET /.well-known/oauth-protected-resource/mcp` — returning
 `{"resource": …, "authorization_servers": ["<BOOKLORE_OAUTH_AUTHORIZATION_SERVER>"]}`
 (404 in service mode), and — when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false` — the
 `/mcp` endpoint answers tokenless requests with `401` +

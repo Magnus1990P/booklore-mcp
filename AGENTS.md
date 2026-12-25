@@ -53,8 +53,9 @@ Key internals to know before editing:
   calling `runtime.client.*` unchanged. Never log tokens (sessions are keyed by
   SHA-256); never read `client._http`/`client._ensure_token` from tools — use the
   public `healthcheck()` / `stream_post()` / `get_*` methods so dispatch applies.
-  In oidc mode `app.py` also serves RFC 9728 discovery
-  (`/.well-known/oauth-protected-resource`, AS from
+  In oidc mode `app.py` also serves RFC 9728 discovery at both
+  `/.well-known/oauth-protected-resource` and the path-aware
+  `/.well-known/oauth-protected-resource<mcp_path>` (AS from
   `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` or the userinfo URL minus `/userinfo`) and,
   when the service fallback is disabled, a 401 + `WWW-Authenticate` challenge on
   the MCP path via `OAuthChallengeMiddleware` — that is what lets a gateway (e.g.
