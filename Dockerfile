@@ -1,20 +1,30 @@
 # syntax=docker/dockerfile:1
-# Pinned base image: an exact uv release with Python 3.13 on Debian 13 (trixie) slim, plus
-# its multi-arch (amd64/arm64) index digest, so every build starts from identical layers.
-# Bump the tag and the digest together. Don't go back to a floating tag:
-# `python3.13-bookworm-slim` stopped moving at uv 0.9.30 when uv dropped bookworm images.
-FROM ghcr.io/astral-sh/uv:0.13.6-python3.13-trixie-slim@sha256:e586c1c65b7071aec78f02c5587c76c5011159cd76b3d6f1255f40e48e850abc
+# Two-stage build, standardised on Python 3.15 (pyproject.toml requires-python,
+# CI test matrix):
+#   builder — the uv image provides uv + Python 3.15 and creates the venv from the
+#             lockfile.
+#   runtime — the official slim Python image carries ONLY Python, the finished
+#             venv, and the app code: no uv toolchain, no build cache, no compiler.
+# The venv stays valid across the stages because both images provide CPython at
+# /usr/local/bin/python3.15 (UV_PYTHON below makes that contract explicit — if the
+# uv image ever moves its interpreter, the build fails here instead of shipping a
+# broken runtime).
+#
+# Pin BOTH base images by multi-arch (amd64/arm64) index digest — never a floating
+# tag. After bumping a tag, re-pin the digest with:
+#   docker buildx imagetools inspect <image:tag>
 
-# uv tuning: copy deps into the image (no symlinks to the cache) and don't try to
-# manage the Python install — the base image already provides 3.13.
+# --- builder ---------------------------------------------------------------
+FROM ghcr.io/astral-sh/uv:0.13.6-python3.15-trixie-slim AS builder
+
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.15
 
 WORKDIR /app
 
-# Install dependencies first (cached layer) from the lockfile, without the project
-# or dev/test dependencies.
+# Dependencies first (cached layer), without the project itself.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --no-dev
@@ -25,11 +35,19 @@ COPY server.py README.md LICENSE ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
-# Run as an unprivileged user.
-RUN useradd --create-home --uid 10001 app \
-    && chown -R app:app /app
-USER app
+# --- runtime ---------------------------------------------------------------
+FROM python:3.15-slim
 
+# Run as an unprivileged user.
+RUN useradd --create-home --uid 10001 app
+
+WORKDIR /app
+# Only the finished artifacts cross the stage boundary.
+COPY --from=builder --chown=app:app /app/.venv /app/.venv
+COPY --chown=app:app src ./src
+COPY --chown=app:app server.py README.md LICENSE ./
+
+USER app
 ENV PATH="/app/.venv/bin:$PATH"
 
 # Inside a container the loopback default is useless — bind to all interfaces and

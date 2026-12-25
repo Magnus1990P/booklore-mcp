@@ -154,6 +154,103 @@ async def test_delete_shelf_returns_confirmation(authed):
     assert "Deleted shelf 3" in result.data
 
 
+async def test_create_shelf_can_be_public(authed):
+    route = authed.post(f"{BASE}/api/v1/shelves").mock(
+        return_value=httpx.Response(200, json={"id": 9, "name": "Shared"})
+    )
+
+    async with Client(mcp) as mcp_client:
+        result = await mcp_client.call_tool(
+            "create_shelf", {"name": "Shared", "public_shelf": True}
+        )
+
+    assert json.loads(route.calls.last.request.content) == {"name": "Shared", "publicShelf": True}
+    assert result.data["id"] == 9
+
+
+async def test_edit_basic_metadata_maps_fields_and_enums(authed):
+    route = authed.put(f"{BASE}/api/v1/books/5/metadata").mock(
+        return_value=httpx.Response(200, json={"id": 5})
+    )
+
+    async with Client(mcp) as mcp_client:
+        await mcp_client.call_tool(
+            "edit_basic_metadata",
+            {
+                "book_id": 5,
+                "authors": ["Jane Doe"],
+                "title": "A Book",
+                "subtitle": "A Subtitle",
+                "series_name": "The Series",
+                "series_index": 2.5,
+                "series_total": 7,
+                "language": "Norsk",
+                "genres": ["Fantasy", "History"],
+                "open_library_id": "OL123W",
+                "asin": "B0ASIN",
+                "goodreads_id": "12345-some-title",
+                "page_count": 321,
+                "publisher": "Forlaget",
+                "published_date": "2024-05-01",
+                "content_rating": "Mature",
+                "age_rating": "13+",
+            },
+        )
+
+    request = route.calls.last.request
+    assert request.url.params["replaceMode"] == "REPLACE_WHEN_PROVIDED"
+    body = json.loads(request.content)
+    assert body["clearFlags"] == {}
+    assert body["metadata"] == {
+        "authors": ["Jane Doe"],
+        "title": "A Book",
+        "subtitle": "A Subtitle",
+        "seriesName": "The Series",
+        "seriesNumber": 2.5,
+        "seriesTotal": 7,
+        "language": "Norsk",
+        "categories": ["Fantasy", "History"],
+        "openLibraryId": "OL123W",
+        "asin": "B0ASIN",
+        "goodreadsId": "12345",  # slug form normalized to the bare numeric id
+        "pageCount": 321,
+        "publisher": "Forlaget",
+        "publishedDate": "2024-05-01",
+        "contentRating": "MATURE",
+        "ageRating": "THIRTEEN_PLUS",
+    }
+
+
+async def test_edit_basic_metadata_writes_only_given_fields(authed):
+    route = authed.put(f"{BASE}/api/v1/books/5/metadata").mock(
+        return_value=httpx.Response(200, json={"id": 5})
+    )
+
+    async with Client(mcp) as mcp_client:
+        await mcp_client.call_tool(
+            "edit_basic_metadata", {"book_id": 5, "title": "New", "age_rating": "ALL_AGES"}
+        )
+
+    body = json.loads(route.calls.last.request.content)
+    assert body["metadata"] == {"title": "New", "ageRating": "ALL_AGES"}  # enum name accepted too
+
+
+async def test_edit_basic_metadata_rejects_bad_rating(authed):
+    authed.put(f"{BASE}/api/v1/books/5/metadata").mock(return_value=httpx.Response(200, json={}))
+
+    async with Client(mcp) as mcp_client:
+        with pytest.raises(Exception, match="Invalid content_rating"):
+            await mcp_client.call_tool(
+                "edit_basic_metadata", {"book_id": 5, "content_rating": "PG-13"}
+            )
+
+
+async def test_edit_basic_metadata_requires_a_field(authed):
+    async with Client(mcp) as mcp_client:
+        with pytest.raises(Exception, match="No fields provided"):
+            await mcp_client.call_tool("edit_basic_metadata", {"book_id": 5})
+
+
 _SHELF_BOOKS = [
     {"id": 1, "title": "Dune", "shelves": [{"id": 7, "name": "Sci-Fi"}], "metadata": {}},
     {"id": 2, "title": "Hyperion", "shelves": [], "metadata": {}},

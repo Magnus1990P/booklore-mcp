@@ -18,7 +18,8 @@ cp .env.example .env   # add your BookLore URL + credentials (used for live test
 
 ## Dev loop
 
-Run all four before opening a PR — CI runs the same across Python 3.12–3.14:
+Run all four before opening a PR — CI runs the same on Python 3.15 (on PRs to
+`main` only; merging requires the CI checks to pass, see CICD.md):
 
 ```bash
 uv run ruff check .         # lint

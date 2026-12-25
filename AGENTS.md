@@ -67,7 +67,8 @@ Key internals to know before editing:
 
 ## Running checks
 
-Run the full gate before proposing changes (CI runs the same on 3.12–3.14):
+Run the full gate before proposing changes (CI runs the same on Python 3.15, on
+pull requests to `main` only — see CICD.md):
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
