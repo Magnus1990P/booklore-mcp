@@ -3,7 +3,7 @@ name = "booklore-mcp"
 version = "0.1.2"
 description = "Local MCP server wrapping a self-hosted BookLore instance's REST API"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Willian Paixão" }]
@@ -12,9 +12,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
 dependencies = [
@@ -49,7 +47,7 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py315"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -63,7 +61,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.15"
 files = ["src/booklore_mcp", "server.py"]
 ignore_missing_imports = true
 check_untyped_defs = true

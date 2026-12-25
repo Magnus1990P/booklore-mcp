@@ -1,13 +1,12 @@
 name: CI
 
-# Validation pipeline. Runs on develop/main pushes, pull requests to main, and
-# v* tags — it lints, type-checks, tests, audits dependencies, and builds +
+# Validation pipeline. Runs ONLY on pull requests to main (plus manual
+# dispatch) — pushes and tags do not trigger it. Merging to main is gated by
+# branch protection requiring these checks to pass (see CICD.md). It lints,
+# type-checks, tests on Python 3.15, audits dependencies, and builds +
 # smoke-tests the Docker image, but NEVER publishes. Publishing is the release
 # pipeline's job (release.yml), which runs when a PR is merged into main.
 on:
-  push:
-    branches: [main, develop]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -75,7 +74,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.12", "3.13", "3.14"]
+        # Standardised on a single Python version — keep in sync with
+        # requires-python / ruff target / mypy python_version in pyproject.toml.
+        python-version: ["3.15"]
 
     steps:
       - name: Checkout code
@@ -119,14 +120,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Check the release tag matches the package version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          version="$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")"
-          if [[ "${GITHUB_REF_NAME#v}" != "$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match pyproject.toml version $version"
-            exit 1
-          fi
+      # (Release-tag validation lives in release.yml, which runs on merge to main.)
 
       - name: Set up QEMU (arm64 builds)
         uses: docker/setup-qemu-action@v4

@@ -26,9 +26,11 @@ updates:
       prefix: "deps"
     open-pull-requests-limit: 5
 
-  # Dockerfile base image. It is pinned as `<uv version>-python3.13-trixie-slim@sha256:…`;
-  # Dependabot keeps the `-python3.13-trixie-slim` suffix and bumps the version and
-  # digest together.
+  # Dockerfile base images: the builder stage uses
+  # `ghcr.io/astral-sh/uv:<uv version>-python3.15-trixie-slim` and the runtime stage
+  # `python:3.15-slim` (two-stage build, Python 3.15 standard). Dependabot bumps the
+  # tags; re-pin each tag's multi-arch digest afterwards with
+  # `docker buildx imagetools inspect <image:tag>`.
   - package-ecosystem: "docker"
     directory: "/"
     target-branch: "develop"
