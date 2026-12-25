@@ -61,17 +61,29 @@ Kanidm), instead of the single service account:
 | `BOOKLORE_SESSION_TTL` / `BOOKLORE_MAX_SESSIONS` | `3600` / `64` | per-token session cache bounds (idle TTL s, LRU); tokens are keyed by SHA-256 and never logged |
 | `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | authorization server advertised in the OAuth discovery metadata (below) |
 
-**OAuth discovery (for gateways like OpenClaw).** In oidc mode the HTTP transport
-also serves RFC 9728 discovery at both the root and the path-aware URL —
-`GET /.well-known/oauth-protected-resource` and
-`GET /.well-known/oauth-protected-resource/mcp` — returning
-`{"resource": …, "authorization_servers": ["<BOOKLORE_OAUTH_AUTHORIZATION_SERVER>"]}`
-(404 in service mode), and — when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false` — the
-`/mcp` endpoint answers tokenless requests with `401` +
-`WWW-Authenticate: Bearer resource_metadata=…`, which is what makes an MCP client
-start the per-requester OAuth flow against the IdP. With the fallback enabled
-(default), tokenless requests pass through as the service account and no challenge
-is issued.
+**OAuth facade (for gateways like OpenClaw).** In oidc mode the HTTP transport acts
+as a **same-origin authorization-server facade**, because gateway SDKs lock every
+OAuth fetch to the MCP server's own origin (SSRF policy):
+
+- `GET /.well-known/oauth-protected-resource` **and** the path-aware
+  `…/oauth-protected-resource/mcp` (RFC 9728) return
+  `{"resource": "<this server>/mcp", "authorization_servers": ["<this server's own origin>"]}`
+  (404 in service mode);
+- `GET /.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`
+  (plus their `/mcp`-suffixed variants) serve the **upstream IdP's** discovery
+  document fetched server-side from
+  `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` (default: `BOOKLORE_OIDC_USERINFO_URL` minus
+  `/userinfo`), rewritten so `issuer`, `token_endpoint`, `registration_endpoint`,
+  `jwks_uri`, `userinfo_endpoint`, … all point at this server's own `/oauth2/*`
+  paths — except `authorization_endpoint`, which stays on the IdP (that hop is
+  the user's browser). Upstream doc cached for `BOOKLORE_OAUTH_METADATA_TTL`
+  (default `300`s);
+- `GET|POST /oauth2/*` (token, register, jwks, userinfo, …) is proxied to the same
+  path on the upstream AS (fixed target — a controlled facade, not open SSRF);
+- when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false`, `/mcp` answers tokenless requests
+  with `401` + `WWW-Authenticate: Bearer resource_metadata=…`, which starts the
+  client's OAuth flow. With the fallback enabled (default), tokenless requests
+  pass through as the service account and no challenge is issued.
 
 > **Audience caveat:** the token the gateway obtains is for the IdP client it
 > registered (e.g. `openclaw`), but Grimmory may trust only its own client's

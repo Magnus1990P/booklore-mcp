@@ -8,12 +8,15 @@ pull in before the server runs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -35,6 +38,8 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[None]:
         yield
     finally:
         await runtime.close()
+        if _oauth_http is not None:
+            await _oauth_http.aclose()
 
 
 mcp = FastMCP(
@@ -58,12 +63,30 @@ mcp = FastMCP(
 
 
 _WELL_KNOWN_PATH = "/.well-known/oauth-protected-resource"
+_OAUTH2_PREFIX = "/oauth2"
+# AS discovery documents are served on the server's own origin (facade mode).
+_AS_WELL_KNOWN = ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration")
+
+# Lazily created HTTP client for the OAuth facade (upstream discovery fetch +
+# /oauth2/* proxy). Separate from the BookLore client — different base.
+_oauth_http: httpx.AsyncClient | None = None
+# Cache of the upstream AS discovery document (single upstream per process).
+_upstream_cfg: dict | None = None
+_upstream_cfg_at: float = 0.0
+_upstream_cfg_lock = asyncio.Lock()
 
 
-def _authorization_server() -> str | None:
-    """The OAuth authorization server to advertise in the protected-resource
-    metadata: BOOKLORE_OAUTH_AUTHORIZATION_SERVER if set, else the
-    BOOKLORE_OIDC_USERINFO_URL with its trailing /userinfo stripped."""
+def _oauth_client() -> httpx.AsyncClient:
+    global _oauth_http
+    if _oauth_http is None or _oauth_http.is_closed:
+        _oauth_http = httpx.AsyncClient(timeout=config.OIDC_USERINFO_TIMEOUT)
+    return _oauth_http
+
+
+def _upstream_as() -> str | None:
+    """The upstream IdP authorization server (e.g. Kanidm's
+    https://kanidm.example.com/oauth2/openid/<client>): BOOKLORE_OAUTH_AUTHORIZATION_SERVER
+    if set, else the BOOKLORE_OIDC_USERINFO_URL with its trailing /userinfo stripped."""
     if config.OAUTH_AUTHORIZATION_SERVER:
         return config.OAUTH_AUTHORIZATION_SERVER.rstrip("/")
     userinfo = (config.OIDC_USERINFO_URL or "").rstrip("/")
@@ -72,20 +95,119 @@ def _authorization_server() -> str | None:
     return None
 
 
+async def _upstream_metadata(upstream: str) -> dict | None:
+    """The upstream AS discovery document, cached for BOOKLORE_OAUTH_METADATA_TTL."""
+    global _upstream_cfg, _upstream_cfg_at
+    if (
+        _upstream_cfg is not None
+        and time.monotonic() - _upstream_cfg_at < config.OAUTH_METADATA_TTL
+    ):
+        return _upstream_cfg
+    async with _upstream_cfg_lock:
+        if (
+            _upstream_cfg is not None
+            and time.monotonic() - _upstream_cfg_at < config.OAUTH_METADATA_TTL
+        ):
+            return _upstream_cfg
+        try:
+            resp = await _oauth_client().get(f"{upstream}/.well-known/openid-configuration")
+        except httpx.HTTPError as exc:
+            log.warning("oauth facade: upstream discovery fetch failed", error=str(exc))
+            return None
+        if resp.status_code != 200:
+            log.warning("oauth facade: upstream discovery -> %s", resp.status_code)
+            return None
+        _upstream_cfg = resp.json()
+        _upstream_cfg_at = time.monotonic()
+        return _upstream_cfg
+
+
+def _facade_base(request: Request) -> str:
+    """This server's own origin, as seen by the client (Host header)."""
+    return str(request.base_url).rstrip("/")
+
+
 # RFC 9728 inserts the well-known segment BEFORE the resource path, so clients probe
 # both the root form and the path-aware form (/.well-known/oauth-protected-resource/mcp)
 # — serve the same document on both.
 @mcp.custom_route(_WELL_KNOWN_PATH, methods=["GET"], include_in_schema=False)
 @mcp.custom_route(_WELL_KNOWN_PATH + config.MCP_PATH, methods=["GET"], include_in_schema=False)
 async def _oauth_protected_resource(request: Request) -> Response:
-    """RFC 9728 protected-resource metadata (oidc mode only; 404 otherwise): tells
-    MCP clients which authorization server to run the OAuth flow against, so a
-    gateway can do per-requester sign-in against the IdP (e.g. Kanidm)."""
-    as_url = _authorization_server()
-    if config.AUTH_MODE != "oidc" or not as_url:
+    """RFC 9728 protected-resource metadata (oidc mode only; 404 otherwise). The
+    facade advertises THIS server's origin as the authorization server, so
+    same-origin-locked MCP clients run the OAuth flow against us; we proxy the
+    actual AS calls to the IdP (see _as_metadata / _oauth_proxy)."""
+    if config.AUTH_MODE != "oidc":
         return Response(status_code=404)
-    resource = str(request.base_url).rstrip("/") + config.MCP_PATH
-    return JSONResponse({"resource": resource, "authorization_servers": [as_url]})
+    base = _facade_base(request)
+    return JSONResponse({"resource": base + config.MCP_PATH, "authorization_servers": [base]})
+
+
+async def _as_metadata(request: Request) -> Response:
+    """AS discovery on our own origin: fetch the upstream IdP's
+    openid-configuration, then rewrite it for same-origin clients — `issuer` and
+    every endpoint URL that lives under the upstream AS become our own
+    /oauth2/* paths (proxied by _oauth_proxy); `authorization_endpoint` stays on
+    the IdP, because that hop is done by the user's browser, not the gateway."""
+    upstream = _upstream_as()
+    if config.AUTH_MODE != "oidc" or not upstream:
+        return Response(status_code=404)
+    cfg = await _upstream_metadata(upstream)
+    if cfg is None:
+        return JSONResponse(
+            {"error": "bad_gateway", "detail": "upstream authorization server unreachable"},
+            status_code=502,
+        )
+    base = _facade_base(request)
+    out = dict(cfg)
+    out["issuer"] = base  # SDKs validate issuer against the discovery URL — must be self
+    for key, value in list(out.items()):
+        if key == "authorization_endpoint":
+            continue  # browser hop — stays on the IdP
+        if isinstance(value, str) and value.startswith(upstream + "/"):
+            out[key] = base + _OAUTH2_PREFIX + value[len(upstream) :]
+    return JSONResponse(out)
+
+
+for _path in _AS_WELL_KNOWN:
+    mcp.custom_route(_path, methods=["GET"], include_in_schema=False)(_as_metadata)
+    mcp.custom_route(_path + config.MCP_PATH, methods=["GET"], include_in_schema=False)(
+        _as_metadata
+    )
+
+
+@mcp.custom_route(_OAUTH2_PREFIX + "/{path:path}", methods=["GET", "POST"], include_in_schema=False)
+async def _oauth_proxy(request: Request) -> Response:
+    """Proxy /oauth2/* (token, register, jwks, userinfo, …) to the same path on the
+    upstream IdP AS. The target is fixed (the configured AS) — only the path suffix
+    varies, and it is sanitized — so this is a controlled facade, not open SSRF.
+    Request/response bodies may carry codes and tokens: never logged."""
+    upstream = _upstream_as()
+    if config.AUTH_MODE != "oidc" or not upstream:
+        return Response(status_code=404)
+    suffix = str(request.path_params["path"])
+    if not suffix or ".." in suffix:
+        return Response(status_code=404)
+    target = f"{upstream}/{suffix}"
+    fwd_headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() in {"content-type", "accept", "authorization"}
+    }
+    body = await request.body()
+    try:
+        resp = await _oauth_client().request(
+            request.method, target, content=body or None, headers=fwd_headers
+        )
+    except httpx.HTTPError as exc:
+        log.warning("oauth facade: upstream call failed", path=suffix, error=str(exc))
+        return JSONResponse({"error": "bad_gateway"}, status_code=502)
+    resp_headers = {
+        k: v
+        for k, v in resp.headers.items()
+        if k.lower() in {"content-type", "www-authenticate", "cache-control"}
+    }
+    return Response(content=resp.content, status_code=resp.status_code, headers=resp_headers)
 
 
 def _has_credentials(scope: MutableMapping[str, Any]) -> bool:

@@ -1,9 +1,10 @@
-"""OAuth protected-resource discovery (RFC 9728) and the 401 challenge on /mcp.
+"""OAuth facade: protected-resource discovery (RFC 9728), same-origin AS metadata,
+the /oauth2/* proxy, and the 401 challenge on /mcp.
 
 Exercised at the HTTP layer: the FastMCP Starlette app is driven through httpx's
-ASGI transport (with its lifespan driven manually, so the session manager starts).
-These routes never call BookLore, so no respx mocking is needed. Config is read at
-request time, so tests monkeypatch `config` freely.
+ASGI transport (lifespan driven manually so the session manager starts). The
+facade's calls to the upstream IdP go through httpx and are mocked with respx.
+Config is read at request time, so tests monkeypatch `config` freely.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import httpx
 import pytest
 from starlette.middleware import Middleware
 
+import booklore_mcp.app as app_mod
 from booklore_mcp import config
 from booklore_mcp.app import OAuthChallengeMiddleware, mcp
 
@@ -24,6 +26,17 @@ IDP = "https://kanidm.tailb89add.ts.net"
 CLIENT = "openclaw"
 USERINFO = f"{IDP}/oauth2/openid/{CLIENT}/userinfo"
 AS = f"{IDP}/oauth2/openid/{CLIENT}"
+
+UPSTREAM_CONFIG = {
+    "issuer": AS,
+    "authorization_endpoint": f"{AS}/authorize",
+    "token_endpoint": f"{AS}/token",
+    "registration_endpoint": f"{AS}/register",
+    "jwks_uri": f"{AS}/jwks",
+    "userinfo_endpoint": f"{AS}/userinfo",
+    "response_types_supported": ["code"],
+    "grant_types_supported": ["authorization_code", "refresh_token"],
+}
 
 
 @asynccontextmanager
@@ -63,6 +76,11 @@ def oidc_http(monkeypatch):
     monkeypatch.setattr(config, "ALLOW_SERVICE_FALLBACK", False)
     monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", False)
     monkeypatch.setattr(config, "MCP_PATH", "/mcp")
+    monkeypatch.setattr(config, "OAUTH_METADATA_TTL", 300.0)
+    # Fresh facade client + upstream-metadata cache per test.
+    monkeypatch.setattr(app_mod, "_oauth_http", None)
+    monkeypatch.setattr(app_mod, "_upstream_cfg", None)
+    monkeypatch.setattr(app_mod, "_upstream_cfg_at", 0.0)
     return mcp.http_app(path="/mcp", middleware=[Middleware(OAuthChallengeMiddleware)])
 
 
@@ -76,21 +94,16 @@ async def request(app, method: str, path: str, **kwargs: Any) -> httpx.Response:
             return resp
 
 
-async def test_protected_resource_metadata_derived_from_userinfo_url(oidc_http):
+# --- protected-resource metadata (RFC 9728) ---------------------------------
+
+
+async def test_protected_resource_advertises_own_origin(oidc_http):
     resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["authorization_servers"] == [AS]  # userinfo URL minus /userinfo
+    # Facade mode: authorization_servers points at THIS server, not the IdP.
+    assert body["authorization_servers"] == ["http://mcp.test"]
     assert body["resource"] == "http://mcp.test/mcp"
-
-
-async def test_protected_resource_metadata_uses_explicit_authorization_server(
-    oidc_http, monkeypatch
-):
-    other = f"{IDP}/oauth2/openid/grimmory"
-    monkeypatch.setattr(config, "OAUTH_AUTHORIZATION_SERVER", other)
-    resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource")
-    assert resp.json()["authorization_servers"] == [other]
 
 
 async def test_protected_resource_metadata_also_served_path_aware(oidc_http):
@@ -98,7 +111,7 @@ async def test_protected_resource_metadata_also_served_path_aware(oidc_http):
     resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource/mcp")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["authorization_servers"] == [AS]
+    assert body["authorization_servers"] == ["http://mcp.test"]
     assert body["resource"] == "http://mcp.test/mcp"
 
 
@@ -106,6 +119,97 @@ async def test_protected_resource_metadata_404_in_service_mode(oidc_http, monkey
     monkeypatch.setattr(config, "AUTH_MODE", "service")
     resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource")
     assert resp.status_code == 404
+
+
+# --- same-origin AS metadata -------------------------------------------------
+
+
+async def test_as_metadata_rewritten_to_own_origin(oidc_http, respx_mock):
+    discovery = respx_mock.get(f"{AS}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(200, json=UPSTREAM_CONFIG)
+    )
+    for path in (
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration/mcp",
+    ):
+        resp = await request(oidc_http, "GET", path)
+        assert resp.status_code == 200, path
+        body = resp.json()
+        assert body["issuer"] == "http://mcp.test"  # self: SDK validates issuer == origin
+        assert body["token_endpoint"] == "http://mcp.test/oauth2/token"
+        assert body["registration_endpoint"] == "http://mcp.test/oauth2/register"
+        assert body["jwks_uri"] == "http://mcp.test/oauth2/jwks"
+        assert body["userinfo_endpoint"] == "http://mcp.test/oauth2/userinfo"
+        # The authorization hop stays on the IdP — it's done by the user's browser.
+        assert body["authorization_endpoint"] == f"{AS}/authorize"
+        assert body["response_types_supported"] == ["code"]
+    assert discovery.call_count == 1  # upstream doc fetched once, then cached
+
+
+async def test_as_metadata_404_in_service_mode(oidc_http, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_MODE", "service")
+    resp = await request(oidc_http, "GET", "/.well-known/openid-configuration")
+    assert resp.status_code == 404
+
+
+async def test_as_metadata_502_when_upstream_unreachable(oidc_http, respx_mock):
+    respx_mock.get(f"{AS}/.well-known/openid-configuration").mock(
+        side_effect=httpx.ConnectError("no route")
+    )
+    resp = await request(oidc_http, "GET", "/.well-known/oauth-authorization-server")
+    assert resp.status_code == 502
+
+
+# --- /oauth2/* proxy ----------------------------------------------------------
+
+
+async def test_oauth2_token_is_proxied_to_upstream(oidc_http, respx_mock):
+    token_route = respx_mock.post(f"{AS}/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "at-123", "token_type": "Bearer"})
+    )
+    resp = await request(
+        oidc_http,
+        "POST",
+        "/oauth2/token",
+        content=b"grant_type=authorization_code&code=abc&redirect_uri=http://mcp.test/cb",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["access_token"] == "at-123"
+    sent = token_route.calls.last.request
+    assert sent.url == f"{AS}/token"
+    assert b"grant_type=authorization_code" in sent.content
+
+
+async def test_oauth2_register_and_jwks_are_proxied(oidc_http, respx_mock):
+    reg = respx_mock.post(f"{AS}/register").mock(
+        return_value=httpx.Response(201, json={"client_id": "dyn-1"})
+    )
+    resp = await request(
+        oidc_http, "POST", "/oauth2/register", json={"redirect_uris": ["http://mcp.test/cb"]}
+    )
+    assert resp.status_code == 201
+    assert resp.json()["client_id"] == "dyn-1"
+    assert reg.calls.last.request.url == f"{AS}/register"
+
+    jwks = respx_mock.get(f"{AS}/jwks").mock(return_value=httpx.Response(200, json={"keys": []}))
+    resp = await request(oidc_http, "GET", "/oauth2/jwks")
+    assert resp.status_code == 200
+    assert jwks.called
+
+
+async def test_oauth2_proxy_404_in_service_mode_and_path_traversal_blocked(oidc_http, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_MODE", "service")
+    resp = await request(oidc_http, "POST", "/oauth2/token", content=b"x=1")
+    assert resp.status_code == 404
+    monkeypatch.setattr(config, "AUTH_MODE", "oidc")
+    resp = await request(oidc_http, "GET", "/oauth2/..%2Fsecret")
+    assert resp.status_code in (404, 400)
+
+
+# --- 401 challenge on /mcp ----------------------------------------------------
 
 
 async def test_mcp_endpoint_challenges_tokenless_requests_when_fallback_off(oidc_http):

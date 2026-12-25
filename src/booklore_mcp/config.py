@@ -54,12 +54,15 @@ ALLOW_SERVICE_FALLBACK = _env_bool("BOOKLORE_ALLOW_SERVICE_FALLBACK", True)
 # distinct tokens can be probed.
 SESSION_TTL = float(os.environ.get("BOOKLORE_SESSION_TTL", "3600"))
 MAX_SESSIONS = int(os.environ.get("BOOKLORE_MAX_SESSIONS", "64"))
-# OAuth 2.0 protected-resource metadata (oidc mode): the authorization server MCP
-# clients should run their OAuth flow against, e.g. Kanidm's
-# https://kanidm.example.com/oauth2/openid/<client>. Served at
-# GET /.well-known/oauth-protected-resource. Defaults to BOOKLORE_OIDC_USERINFO_URL
-# with the trailing /userinfo stripped.
+# OAuth facade (oidc mode): the UPSTREAM IdP authorization server, e.g. Kanidm's
+# https://kanidm.example.com/oauth2/openid/<client>. The MCP server serves
+# AS metadata on its OWN origin (rewritten from this upstream's discovery doc)
+# and proxies /oauth2/* to it, so same-origin-locked MCP clients can run the
+# flow. Defaults to BOOKLORE_OIDC_USERINFO_URL with the trailing /userinfo
+# stripped. The protected-resource doc advertises the server's own origin.
 OAUTH_AUTHORIZATION_SERVER = os.environ.get("BOOKLORE_OAUTH_AUTHORIZATION_SERVER")
+# Cache TTL (seconds) for the upstream AS discovery document.
+OAUTH_METADATA_TTL = float(os.environ.get("BOOKLORE_OAUTH_METADATA_TTL", "300"))
 # MCP endpoint path (also where the 401 + WWW-Authenticate challenge is issued).
 MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
 # Per-request timeout (seconds). Metadata writes regenerate covers server-side and
