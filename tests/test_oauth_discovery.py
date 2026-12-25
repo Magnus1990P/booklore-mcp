@@ -93,6 +93,15 @@ async def test_protected_resource_metadata_uses_explicit_authorization_server(
     assert resp.json()["authorization_servers"] == [other]
 
 
+async def test_protected_resource_metadata_also_served_path_aware(oidc_http):
+    # RFC 9728: well-known segment inserted before the resource path (/mcp).
+    resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource/mcp")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["authorization_servers"] == [AS]
+    assert body["resource"] == "http://mcp.test/mcp"
+
+
 async def test_protected_resource_metadata_404_in_service_mode(oidc_http, monkeypatch):
     monkeypatch.setattr(config, "AUTH_MODE", "service")
     resp = await request(oidc_http, "GET", "/.well-known/oauth-protected-resource")
@@ -110,7 +119,9 @@ async def test_mcp_endpoint_challenges_tokenless_requests_when_fallback_off(oidc
     assert resp.status_code == 401
     challenge = resp.headers["www-authenticate"]
     assert challenge.startswith("Bearer ")
-    assert 'resource_metadata="http://mcp.test/.well-known/oauth-protected-resource"' in challenge
+    assert (
+        'resource_metadata="http://mcp.test/.well-known/oauth-protected-resource/mcp"' in challenge
+    )
 
 
 async def test_mcp_endpoint_passes_through_when_fallback_on(oidc_http, monkeypatch):

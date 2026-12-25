@@ -72,7 +72,11 @@ def _authorization_server() -> str | None:
     return None
 
 
+# RFC 9728 inserts the well-known segment BEFORE the resource path, so clients probe
+# both the root form and the path-aware form (/.well-known/oauth-protected-resource/mcp)
+# — serve the same document on both.
 @mcp.custom_route(_WELL_KNOWN_PATH, methods=["GET"], include_in_schema=False)
+@mcp.custom_route(_WELL_KNOWN_PATH + config.MCP_PATH, methods=["GET"], include_in_schema=False)
 async def _oauth_protected_resource(request: Request) -> Response:
     """RFC 9728 protected-resource metadata (oidc mode only; 404 otherwise): tells
     MCP clients which authorization server to run the OAuth flow against, so a
@@ -121,7 +125,7 @@ class OAuthChallengeMiddleware:
                 (v.decode() for k, v in scope.get("headers", []) if k.lower() == b"host"),
                 f"localhost:{scope.get('server', ('localhost', 8000))[1]}",
             )
-            metadata_url = f"{scheme}://{host}{_WELL_KNOWN_PATH}"
+            metadata_url = f"{scheme}://{host}{_WELL_KNOWN_PATH}{config.MCP_PATH}"
             body = json.dumps({"error": "unauthorized", "resource_metadata": metadata_url}).encode()
             await send(
                 {
