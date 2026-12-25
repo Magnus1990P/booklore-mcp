@@ -53,6 +53,12 @@ Key internals to know before editing:
   calling `runtime.client.*` unchanged. Never log tokens (sessions are keyed by
   SHA-256); never read `client._http`/`client._ensure_token` from tools — use the
   public `healthcheck()` / `stream_post()` / `get_*` methods so dispatch applies.
+  In oidc mode `app.py` also serves RFC 9728 discovery
+  (`/.well-known/oauth-protected-resource`, AS from
+  `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` or the userinfo URL minus `/userinfo`) and,
+  when the service fallback is disabled, a 401 + `WWW-Authenticate` challenge on
+  the MCP path via `OAuthChallengeMiddleware` — that is what lets a gateway (e.g.
+  OpenClaw) run the per-requester OAuth flow against the IdP.
 - **Tools and prompts register by import side-effect.** `tools/__init__.py` imports every
   tool module (each decorates functions with `@mcp.tool`), and the package `__init__.py`
   imports `prompts`. A new tool module must be added to `tools/__init__.py`, and new

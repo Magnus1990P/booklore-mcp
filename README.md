@@ -59,6 +59,23 @@ Kanidm), instead of the single service account:
 | `BOOKLORE_ALLOWED_USERS` | empty | comma-separated allowlist; any other valid token is rejected before any BookLore call (server-side "only these OpenClaw users may use the agent") |
 | `BOOKLORE_ALLOW_SERVICE_FALLBACK` | `true` | requests without a token run as the service account (your admin account for library-wide jobs); `false` requires a token on every request. An invalid *presented* token is always rejected, never downgraded |
 | `BOOKLORE_SESSION_TTL` / `BOOKLORE_MAX_SESSIONS` | `3600` / `64` | per-token session cache bounds (idle TTL s, LRU); tokens are keyed by SHA-256 and never logged |
+| `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` | derived from `BOOKLORE_OIDC_USERINFO_URL` (minus `/userinfo`) | authorization server advertised in the OAuth discovery metadata (below) |
+
+**OAuth discovery (for gateways like OpenClaw).** In oidc mode the HTTP transport
+also serves RFC 9728 discovery: `GET /.well-known/oauth-protected-resource` returns
+`{"resource": …, "authorization_servers": ["<BOOKLORE_OAUTH_AUTHORIZATION_SERVER>"]}`
+(404 in service mode), and — when `BOOKLORE_ALLOW_SERVICE_FALLBACK=false` — the
+`/mcp` endpoint answers tokenless requests with `401` +
+`WWW-Authenticate: Bearer resource_metadata=…`, which is what makes an MCP client
+start the per-requester OAuth flow against the IdP. With the fallback enabled
+(default), tokenless requests pass through as the service account and no challenge
+is issued.
+
+> **Audience caveat:** the token the gateway obtains is for the IdP client it
+> registered (e.g. `openclaw`), but Grimmory may trust only its own client's
+> issuer/audience. If Grimmory 401s the forwarded token, either relax its audience
+> check or point `BOOKLORE_OAUTH_AUTHORIZATION_SERVER` at the `grimmory` client so
+> the flow mints a Grimmory-audience token.
 
 The token source is the request's `Authorization: Bearer` header (set it in the MCP
 client config, e.g. OpenClaw's MCP-server entry) or the trusted proxy header above.
